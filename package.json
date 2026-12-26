@@ -1,0 +1,21 @@
+{
+  "name": "ai-workflow",
+  "version": "0.1.0-alpha.1",
+  "private": false,
+  "type": "module",
+  "license": "MIT",
+  "description": "Cross-model AI collaboration workflow with Git-native work orders, independent peer review, and trusted local CI merge gates.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/flowndays-afk/ai-workflow.git"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test": "node --test 'tests/**/*.test.mjs'",
+    "leak-check": "node scripts/leak-check.mjs",
+    "validate-examples": "node scripts/validate-examples.mjs",
+    "verify": "npm run leak-check && npm run validate-examples && npm test"
+  }
+}

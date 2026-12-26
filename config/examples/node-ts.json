@@ -1,0 +1,130 @@
+{
+  "$schema": "../config.schema.json",
+  "schemaVersion": 1,
+  "project": {
+    "name": "node-ts-app",
+    "repo": "example-org/node-ts-app",
+    "timezone": "UTC",
+    "owner": "example-org"
+  },
+  "branches": {
+    "default": "main",
+    "release": "prod",
+    "orders": "work-orders",
+    "planIds": "plan-ids"
+  },
+  "agents": {
+    "allowed": ["claude", "codex", "antigravity"],
+    "models": {
+      "standard": "STANDARD",
+      "advanced": "ADVANCED"
+    }
+  },
+  "schedule": {
+    "dayStartHour": 9,
+    "dayEndHour": 1,
+    "staleMinutes": 30
+  },
+  "paths": {
+    "protected": [
+      "package.json",
+      "package-lock.json",
+      "tsconfig.json",
+      "next.config.mjs",
+      "src/server/billing/**",
+      "src/app/api/billing/**"
+    ],
+    "trustRoot": [
+      ".github/workflows/deploy.yml",
+      "scripts/deploy/**"
+    ],
+    "forcedR3": [
+      "src/server/auth/**",
+      "src/app/api/auth/**",
+      "src/server/entitlements/**",
+      "src/server/quota/**",
+      "src/middleware.ts"
+    ],
+    "failClosedPrefixes": [
+      "src/server/",
+      "src/app/api/"
+    ],
+    "ordinaryAllowlist": [
+      "src/server/content/",
+      "src/app/api/content/",
+      "src/server/features/",
+      "src/app/api/features/"
+    ],
+    "nonDelegableExtra": [
+      "src/app/pricing/",
+      "src/app/legal/"
+    ],
+    "nonDelegableTopicPatterns": [
+      "\\bpricing\\b",
+      "\\brefunds?\\b",
+      "\\bprivacy policy\\b",
+      "\\bproduction deploy\\b"
+    ],
+    "reportScripts": [
+      "scripts/report-metrics.ts"
+    ],
+    "docsOnly": [
+      "README.md",
+      "docs/**/*.md",
+      "docs/**/*.txt",
+      ".gitignore",
+      ".editorconfig"
+    ]
+  },
+  "ci": {
+    "mode": "local",
+    "localGateCommand": "npm test && npm run build",
+    "affectedCommand": "npm test -- --changed",
+    "buildCommand": "npm run build",
+    "lockfilePath": "package-lock.json",
+    "installedLockfilePath": "node_modules/.package-lock.json"
+  },
+  "policy": {
+    "legacyMergeCutoffId": 0,
+    "fixedP0Ids": [],
+    "newPriorityRuleMinId": 1,
+    "decisionBasisPatterns": ["\\bDEC-[0-9]+\\b"],
+    "requireDeployNo": true,
+    "maxRounds": 3,
+    "maxStackedChain": 3,
+    "maxUnbackfilledSelfReviewR3": 5,
+    "promotionStreakThreshold": 3
+  },
+  "features": {
+    "factories": true,
+    "stackedPrs": true,
+    "decisionAgent": false,
+    "dashboard": true,
+    "selfReviewFallback": false,
+    "bypassGrants": false,
+    "minorFixAfterPass": true,
+    "reviewCarryover": true,
+    "batchWorkOrders": false
+  },
+  "dashboard": {
+    "enabled": true,
+    "label": "order-dashboard",
+    "marker": "<!-- ai-workflow-order-dashboard -->",
+    "alertKeysPrefix": "<!-- ai-workflow-alert-keys:",
+    "title": "[Dashboard] Active Work Orders",
+    "trustedAssociations": ["OWNER", "MEMBER", "COLLABORATOR"]
+  },
+  "skills": {
+    "sourceRoot": "ops/agent-skills",
+    "generatedTargets": [".agents/skills", ".claude/skills"],
+    "forbidRepoSymlinks": true,
+    "lenses": ["ops/agent-skills/lenses/lens-contract-regression.md"],
+    "domains": [
+      {
+        "name": "ui-copy",
+        "match": "^src/(client|app)/",
+        "path": "ops/agent-skills/domains/ui-copy-guard"
+      }
+    ]
+  }
+}

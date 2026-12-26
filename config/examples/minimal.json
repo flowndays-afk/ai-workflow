@@ -1,0 +1,21 @@
+{
+  "$schema": "../config.schema.json",
+  "schemaVersion": 1,
+  "project": {
+    "name": "minimal-starter",
+    "timezone": "UTC"
+  },
+  "branches": {
+    "default": "main",
+    "release": null,
+    "orders": "work-orders",
+    "planIds": "plan-ids"
+  },
+  "agents": {
+    "allowed": ["claude", "codex", "antigravity"]
+  },
+  "paths": {
+    "protected": ["infra/**"],
+    "forcedR3": ["src/auth/**"]
+  }
+}

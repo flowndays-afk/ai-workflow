@@ -1,0 +1,58 @@
+{
+  "$schema": "../config.schema.json",
+  "schemaVersion": 1,
+  "project": {
+    "name": "python-app",
+    "repo": "example-org/python-app",
+    "timezone": "UTC"
+  },
+  "branches": {
+    "default": "main",
+    "release": "release",
+    "orders": "work-orders",
+    "planIds": "plan-ids"
+  },
+  "agents": {
+    "allowed": ["claude", "codex", "antigravity"]
+  },
+  "paths": {
+    "protected": [
+      "pyproject.toml",
+      "uv.lock",
+      "app/payments/**"
+    ],
+    "trustRoot": [
+      ".github/workflows/release.yml",
+      "deploy/**"
+    ],
+    "forcedR3": [
+      "app/auth/**",
+      "app/permissions/**",
+      "migrations/**"
+    ],
+    "failClosedPrefixes": [
+      "app/api/"
+    ],
+    "ordinaryAllowlist": [
+      "app/api/public/",
+      "app/api/catalog/"
+    ],
+    "nonDelegableTopicPatterns": [
+      "\\bpricing\\b",
+      "\\bdata migration\\b",
+      "\\bprivacy\\b"
+    ]
+  },
+  "ci": {
+    "mode": "local",
+    "localGateCommand": "pytest",
+    "affectedCommand": "pytest -q",
+    "buildCommand": null,
+    "lockfilePath": "uv.lock",
+    "installedLockfilePath": null
+  },
+  "features": {
+    "minorFixAfterPass": true,
+    "reviewCarryover": true
+  }
+}

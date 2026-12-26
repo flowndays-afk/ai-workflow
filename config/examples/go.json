@@ -1,0 +1,58 @@
+{
+  "$schema": "../config.schema.json",
+  "schemaVersion": 1,
+  "project": {
+    "name": "go-service",
+    "repo": "example-org/go-service",
+    "timezone": "UTC"
+  },
+  "branches": {
+    "default": "main",
+    "release": "prod",
+    "orders": "work-orders",
+    "planIds": "plan-ids"
+  },
+  "agents": {
+    "allowed": ["claude", "codex", "antigravity"]
+  },
+  "paths": {
+    "protected": [
+      "go.mod",
+      "go.sum",
+      "internal/billing/**"
+    ],
+    "trustRoot": [
+      ".github/workflows/deploy.yml",
+      "infra/terraform/**"
+    ],
+    "forcedR3": [
+      "internal/auth/**",
+      "internal/rbac/**",
+      "cmd/server/main.go"
+    ],
+    "failClosedPrefixes": [
+      "internal/http/"
+    ],
+    "ordinaryAllowlist": [
+      "internal/http/handlers/health.go",
+      "internal/http/handlers/catalog/"
+    ],
+    "nonDelegableTopicPatterns": [
+      "\\bbilling\\b",
+      "\\biam\\b",
+      "\\bproduction release\\b"
+    ]
+  },
+  "ci": {
+    "mode": "local",
+    "localGateCommand": "go test ./...",
+    "affectedCommand": "go test ./...",
+    "buildCommand": "go build ./...",
+    "lockfilePath": "go.sum",
+    "installedLockfilePath": null
+  },
+  "features": {
+    "minorFixAfterPass": true,
+    "reviewCarryover": true
+  }
+}
