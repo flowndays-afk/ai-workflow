@@ -1537,7 +1537,7 @@ verify_bypass_grant() {
   _vbg_tip="$1"; _vbg_sha="$2"; _vbg_client="$3"; _vbg_oid="$4"
   _vbg_risk="$5"; _vbg_diff="$6"; _vbg_factory="${7:-0}"
   _vbg_real_clk="${8:-1}"; _vbg_allow_hd="${9:-}"
-  printf '%s\n' "$_vbg_sha" | grep -Eq '^[0-9a-f]{40}$' || { echo 'invalid bypass grant SHA'; return 1; }
+  printf '%s\n' "$_vbg_sha" | grep -Eq '^([0-9a-f]{40}|[0-9a-f]{64})$' || { echo 'invalid bypass grant SHA'; return 1; }
   _vbg_rows=$(bypass_list_rows "$_vbg_tip")
   _vbg_line=$(printf '%s\n' "$_vbg_rows" | awk -F'\t' -v g="$_vbg_sha" '$1==g && $2=="grant" {print; exit}')
   [ -n "$_vbg_line" ] || { echo "bypass grant $_vbg_sha not found in ledger"; return 1; }
@@ -2236,7 +2236,7 @@ verify_merged_pr_rest() {
       .head.ref == $branch and
       ((.head.repo.full_name // "") | ascii_downcase) == $repo_lc and
       (($expect == "") or (.merge_commit_sha == $expect)) and
-      ((.merge_commit_sha // "") | test("^[0-9a-f]{40}$"))
+      ((.merge_commit_sha // "") | test("^([0-9a-f]{40}|[0-9a-f]{64})$"))
     )) | if length > 0 then "\(.[0].number) \(.[0].merge_commit_sha)" else empty end') || return 2
 
   _vm_pr_num=""
@@ -2269,7 +2269,7 @@ verify_merged_pr_rest() {
             (.head.ref | startswith("integration/")) and
             ((.head.repo.full_name // "") | ascii_downcase) == $repo_lc and
             (($expect == "") or (.merge_commit_sha == $expect)) and
-            ((.merge_commit_sha // "") | test("^[0-9a-f]{40}$"))
+            ((.merge_commit_sha // "") | test("^([0-9a-f]{40}|[0-9a-f]{64})$"))
           )) | .[] | "\(.number)\u001f\(.merge_commit_sha)\u001f\((.body // "") | gsub("\r"; " ") | gsub("\n"; " "))"') || return 2
         if [ -n "$_vm_batch_rows" ]; then
           while IFS="$(printf '\037')" read -r _vm_bnum _vm_bsha _vm_bbody; do
@@ -3545,7 +3545,7 @@ EOF
         [ -n "$_ss_ob_chk" ] || { echo '=== MERGE_BLOCKED: [STACK:SYNC] missing merge-base ==='; exit 1; }
         _ss_done_chk=$(printf '%s' "$_ss_cm_csv" | tr ',' ' ')
         for _ss_ds in $_ss_done_chk; do
-          printf '%s\n' "$_ss_ds" | grep -Eq '^[0-9a-f]{40}$' || {
+          printf '%s\n' "$_ss_ds" | grep -Eq '^([0-9a-f]{40}|[0-9a-f]{64})$' || {
             echo "=== MERGE_BLOCKED: [STACK:SYNC] invalid non-40-hex chain_merges entry ($_ss_ds) ==="
             exit 1
           }
@@ -3608,13 +3608,15 @@ EOF
         line=$0; sub(/\r$/, "", line)
         if (line ~ /^READY:/) {
           rc++
-          if (line !~ /^READY: [0-9a-f]{40}[[:space:]]*$/) bad=1
-          else { ready=line; sub(/^READY: /, "", ready); sub(/[[:space:]]+$/, "", ready) }
+          val=line; sub(/^READY: /, "", val); sub(/[[:space:]]+$/, "", val)
+          if (line !~ /^READY: / || val !~ /^[0-9a-f]+$/ || (length(val)!=40 && length(val)!=64)) bad=1
+          else { ready=val }
         }
         if (line ~ /^BASE:/) {
           bc++
-          if (line !~ /^BASE: [0-9a-f]{40}[[:space:]]*$/) bad=1
-          else { base=line; sub(/^BASE: /, "", base); sub(/[[:space:]]+$/, "", base) }
+          val=line; sub(/^BASE: /, "", val); sub(/[[:space:]]+$/, "", val)
+          if (line !~ /^BASE: / || val !~ /^[0-9a-f]+$/ || (length(val)!=40 && length(val)!=64)) bad=1
+          else { base=val }
         }
         if (line ~ /^REVIEWER:/) {
           vc++
@@ -4008,7 +4010,7 @@ amend_heads() {
   git log --format=%s "$1" | awk -v id="$2" '
     $1=="[ORDER:AMEND]" && ("#" $2)==("#" id) {
       h=substr($5, 6)
-      print ($5 ~ /^head=/ && (h=="none" || (length(h)==40 && h !~ /[^0-9a-f]/)) ? h : "invalid")
+      print ($5 ~ /^head=/ && (h=="none" || ((length(h)==40 || length(h)==64) && h !~ /[^0-9a-f]/)) ? h : "invalid")
     }'
 }
 
@@ -4916,7 +4918,7 @@ case "$CMD" in
     done
     if [ -n "$dec_sha" ]; then
       [ "$self_serve$auto_scope" = 00 ] || order_conflict "--decision-sha cannot be combined with --test-scope/--auto-scope"
-      printf '%s\n' "$dec_sha" | grep -Eq '^[0-9a-f]{40}$' || order_conflict "invalid --decision-sha"
+      printf '%s\n' "$dec_sha" | grep -Eq '^([0-9a-f]{40}|[0-9a-f]{64})$' || order_conflict "invalid --decision-sha"
     fi
     if [ "$self_serve" = 1 ] && [ "$auto_scope" = 1 ]; then
       order_conflict "--test-scope and --auto-scope cannot be combined"
@@ -4937,7 +4939,7 @@ case "$CMD" in
     require_ledger_line "owner confirmation" "$confirm" 600
     ! is_placeholder_value "$confirm" || order_conflict "owner confirmation is a placeholder"
     [ "$has_note" = 0 ] || require_ledger_line "note" "$note" 2400
-    printf '%s\n' "$expected" | grep -Eq '^[0-9a-f]{40}$' || order_conflict "invalid OBSERVED_SHA"
+    printf '%s\n' "$expected" | grep -Eq '^([0-9a-f]{40}|[0-9a-f]{64})$' || order_conflict "invalid OBSERVED_SHA"
     is_new_merge_policy_id "$ID" || order_conflict "orders up to $LEGACY_MERGE_CUTOFF_ID can only be cancelled"
 
     TIP=$(ledger_fetch || true)
@@ -5132,7 +5134,7 @@ case "$CMD" in
     RAW_NOTE="${4:-}"
     case "$ID" in ''|*[!0-9a-zA-Z_-]*|*/*) order_conflict "invalid ID" ;; esac
     [ -z "${HS_AGENT:-}" ] || printf '%s\n' "$HS_AGENT" | grep -Eq "^(${HS_ALLOWED_AGENTS_RE})$" || { echo '=== INVALID_AGENT ==='; exit 1; }
-    printf '%s\n' "$MERGE_SHA" | grep -Eq '^[0-9a-fA-F]{7,40}$' || order_conflict "invalid merge commit sha"
+    printf '%s\n' "$MERGE_SHA" | grep -Eq '^[0-9a-fA-F]{7,64}$' || order_conflict "invalid merge commit sha"
     NOTE=$(sanitize_ledger_text "$RAW_NOTE" 200)
     [ -n "$NOTE" ] || order_conflict "note required"
     TIP=$(ledger_fetch || true)
@@ -5366,7 +5368,7 @@ case "$CMD" in
       owner|shadow|delegate) ;;
       *) order_conflict "invalid --by value: $_dec_by (expected owner|shadow|delegate)" ;;
     esac
-    printf '%s\n' "$REQ_SHA" | grep -Eq '^[0-9a-f]{40}$' || order_conflict "invalid REQUEST_COMMIT_SHA"
+    printf '%s\n' "$REQ_SHA" | grep -Eq '^([0-9a-f]{40}|[0-9a-f]{64})$' || order_conflict "invalid REQUEST_COMMIT_SHA"
     require_ledger_line "choice" "$_dec_choice" 400
     ! is_placeholder_value "$_dec_choice" || order_conflict "choice is a placeholder"
     require_ledger_line "reason" "$_dec_reason" 800
@@ -5539,7 +5541,7 @@ case "$CMD" in
       decision_category_delegable "$_dc_cat" || order_conflict "overturn requires delegable --category"
     fi
     if [ "$_dc_action" = "resolve-overturn" ]; then
-      printf '%s\n' "$_dc_dsha" | grep -Eq '^[0-9a-f]{40}$' || order_conflict "resolve-overturn requires 40-hex --decision-sha"
+      printf '%s\n' "$_dc_dsha" | grep -Eq '^([0-9a-f]{40}|[0-9a-f]{64})$' || order_conflict "resolve-overturn requires 40-hex or 64-hex --decision-sha"
     fi
     ROLE=builder; validate_actor
     [ -n "$HS_AGENT" ] || order_conflict "identity required"
@@ -5776,7 +5778,7 @@ case "$CMD" in
     [ "${HS_BY_DELEGATE:-}" != 1 ] || order_conflict "delegate agent must not revoke bypass"
     [ -n "$_bpr_grant" ] || order_conflict "need --grant <SHA> or --all"
     if [ "$_bpr_grant" != "all" ]; then
-      printf '%s\n' "$_bpr_grant" | grep -Eq '^[0-9a-f]{40}$' || order_conflict "invalid --grant SHA"
+      printf '%s\n' "$_bpr_grant" | grep -Eq '^([0-9a-f]{40}|[0-9a-f]{64})$' || order_conflict "invalid --grant SHA"
     fi
     require_ledger_line "quote" "$_bpr_quote" 800
     ! is_placeholder_value "$_bpr_quote" || order_conflict "quote is a placeholder"
@@ -6335,7 +6337,7 @@ case "$CMD" in
           ! is_placeholder_value "$BLK_ROLLBACK" || order_conflict "ROLLBACK is a placeholder"
           BLK_EXTRA=$(printf 'KIND: decision\nCATEGORY: %s\nQUESTION: %s\nOPTIONS: %s\nREVERSIBLE: %s\nRECOMMENDATION: %s\nIMPACT: %s\nROLLBACK: %s\nBY: %s' \
             "$BLK_CAT" "$BLK_QUESTION" "$_opts_ok" "$BLK_REV" "$BLK_REC" "$BLK_IMPACT" "$BLK_ROLLBACK" "${HS_AGENT:-owner}")
-          if printf '%s\n' "${HS_CLAIM:-}" | grep -Eq '^[0-9a-f]{40}$'; then
+          if printf '%s\n' "${HS_CLAIM:-}" | grep -Eq '^([0-9a-f]{40}|[0-9a-f]{64})$'; then
             BLK_EXTRA=$(printf '%s\nREQUESTED_BY_CLAIM: %s' "$BLK_EXTRA" "$HS_CLAIM")
           fi
           _sum_note=$(sanitize_ledger_text "${NOTE:-$BLK_QUESTION}" 160)
@@ -7565,7 +7567,7 @@ case "$CMD" in
       [ "$_ss_vrc" -eq 0 ] || order_conflict "REST verification failed for ancestor $_ss_aid ($_ss_abr, rc=$_ss_vrc)"
       _ss_amsha=$(printf '%s' "$_ss_vout" | awk '{print $2}')
       _ss_ahsha=$(printf '%s' "$_ss_vout" | awk '{print $3}')
-      printf '%s\n' "$_ss_amsha" | grep -Eq '^[0-9a-f]{40}$' || order_conflict "invalid verified merge SHA for ancestor $_ss_aid: $_ss_amsha"
+      printf '%s\n' "$_ss_amsha" | grep -Eq '^([0-9a-f]{40}|[0-9a-f]{64})$' || order_conflict "invalid verified merge SHA for ancestor $_ss_aid: $_ss_amsha"
       git merge-base --is-ancestor "$_ss_amsha" "$_ss_main" 2>/dev/null || order_conflict "verified merge SHA $_ss_amsha for $_ss_aid is not an ancestor of origin/$_ss_base_br"
       _ss_chain_merges="${_ss_chain_merges:+$_ss_chain_merges,}$_ss_amsha"
       if [ "$_ss_aid" = "$_ss_on" ]; then

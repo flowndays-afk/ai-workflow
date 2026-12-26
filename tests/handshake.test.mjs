@@ -41,7 +41,7 @@ function runHs(cwd, args, envExtra = {}) {
   });
 }
 
-function createFixtureRepo(t, { configOverrides = {}, seedPlanIds = true, seedWorkOrders = true } = {}) {
+function createFixtureRepo(t, { configOverrides = {}, seedPlanIds = true, seedWorkOrders = true, objectFormat = 'sha1' } = {}) {
   const root = makeTempDir();
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 
@@ -51,8 +51,8 @@ function createFixtureRepo(t, { configOverrides = {}, seedPlanIds = true, seedWo
   fs.mkdirSync(remote);
   fs.mkdirSync(work);
 
-  git(remote, 'init', '--bare', '-b', 'main');
-  git(work, 'init', '-b', 'main');
+  git(remote, 'init', '--bare', `--object-format=${objectFormat}`, '-b', 'main');
+  git(work, 'init', `--object-format=${objectFormat}`, '-b', 'main');
   git(work, 'config', 'user.email', 'test@example.com');
   git(work, 'config', 'user.name', 'Test User');
   git(work, 'remote', 'add', 'origin', remote);
@@ -190,7 +190,7 @@ function writeTmp(dir, name, content) {
 }
 
 function parseClaimToken(stdout, role) {
-  const re = new RegExp(`^${role.toUpperCase()}_CLAIM:\\s*([0-9a-f]{40})`, 'm');
+  const re = new RegExp(`^${role.toUpperCase()}_CLAIM:\\s*([0-9a-f]{64}|[0-9a-f]{40})(?![0-9a-f])`, 'm');
   const m = stdout.match(re);
   return m ? m[1] : '';
 }
@@ -491,3 +491,90 @@ test('schedule honors configured project.timezone instead of hardcoded defaults'
   assert.equal(tokyoSched.status, 0, tokyoSched.stderr + tokyoSched.stdout);
   assert.match(tokyoSched.stdout, /PHASE:\s*DAY/);
 });
+
+test('handshake.sh supports SHA-256 Git repositories end-to-end', (t) => {
+  const { root, work, reviewer } = createFixtureRepo(t, { objectFormat: 'sha256' });
+  assert.equal(git(work, 'rev-parse', '--show-object-format'), 'sha256');
+
+  const cid = runHs(work, ['claim-id', 'SHA256 item update'], { HS_AGENT: 'claude' });
+  assert.equal(cid.status, 0, cid.stderr + cid.stdout);
+  assert.match(cid.stdout, /=== PLAN_ID: 1 ===/);
+
+  const ordPath = writeTmp(root, 'ord-sha256.md', makeOrderText({
+    id: '1',
+    title: 'SHA256 item update',
+    branch: 'feat/plan-1-sha256-update',
+    writeScope: 'src/server/content/item.mjs',
+  }));
+  assert.equal(runHs(work, ['order-post', ordPath], { HS_AGENT: 'claude' }).status, 0);
+
+  const bClaim = runHs(work, ['order-next', 'builder', 'claude'], { HS_AGENT: 'claude' });
+  assert.equal(bClaim.status, 0, bClaim.stderr + bClaim.stdout);
+  const bToken = parseClaimToken(bClaim.stdout, 'builder');
+  assert.match(bToken, /^[0-9a-f]{64}$/);
+
+  const rClaim = runHs(reviewer, ['order-next', 'reviewer', 'codex'], { HS_AGENT: 'codex' });
+  assert.equal(rClaim.status, 0, rClaim.stderr + rClaim.stdout);
+  const rToken = parseClaimToken(rClaim.stdout, 'reviewer');
+  assert.match(rToken, /^[0-9a-f]{64}$/);
+
+  assert.equal(runHs(work, ['order-start', 'builder', '1', bToken], { HS_AGENT: 'claude' }).status, 0);
+  assert.equal(runHs(reviewer, ['order-start', 'reviewer', '1', rToken], { HS_AGENT: 'codex' }).status, 0);
+
+  git(work, 'fetch', 'origin', 'work-orders');
+  const woTip = git(work, 'rev-parse', 'origin/work-orders');
+  assert.match(woTip, /^[0-9a-f]{64}$/);
+  const amendRes = runHs(
+    work,
+    ['order-amend', '1', woTip, 'ADR-002 add test scope', '--test-scope', 'tests/item.test.mjs'],
+    { HS_AGENT: 'claude', HS_CLAIM: bToken },
+  );
+  assert.equal(amendRes.status, 0, amendRes.stderr + amendRes.stdout);
+
+  const initB = runHs(work, ['init-builder', 'main', 'feat/plan-1-sha256-update'], {
+    HS_AGENT: 'claude',
+    HS_CLAIM: bToken,
+  });
+  assert.equal(initB.status, 0, initB.stderr + initB.stdout);
+  const baseSha = git(work, 'rev-parse', 'origin/main');
+  assert.match(baseSha, /^[0-9a-f]{64}$/);
+
+  fs.writeFileSync(path.join(work, 'src/server/content/item.mjs'), 'export const item = 256;\n');
+  const readyBody = writeTmp(root, 'ready-sha256.txt', '## Manifest\nUpdated item value to 256.\n');
+  const pushReady = runHs(work, ['push-ready', 'feat/plan-1-sha256-update', '1', 'SHA256 update', readyBody], {
+    HS_AGENT: 'claude',
+    HS_CLAIM: bToken,
+  });
+  assert.equal(pushReady.status, 0, pushReady.stderr + pushReady.stdout);
+  const readySha = git(work, 'rev-parse', 'HEAD');
+  assert.match(readySha, /^[0-9a-f]{64}$/);
+
+  const initR = runHs(reviewer, ['init-reviewer', 'main', 'feat/plan-1-sha256-update'], {
+    HS_AGENT: 'codex',
+    HS_CLAIM: rToken,
+  });
+  assert.equal(initR.status, 0, initR.stderr + initR.stdout);
+  const reviewMsg = writeTmp(root, 'review-sha256.txt', [
+    '[REVIEW:PASS] Verified SHA-256 commit bindings',
+    '',
+    `READY: ${readySha}`,
+    `BASE: ${baseSha}`,
+    'REVIEWER: codex',
+    'MERGE: squash',
+    'DEPLOY: NO',
+    '',
+    'Looks good.',
+    '',
+  ].join('\n'));
+  const pushRev = runHs(reviewer, ['push-review', 'feat/plan-1-sha256-update', reviewMsg], {
+    HS_AGENT: 'codex',
+    HS_CLAIM: rToken,
+  });
+  assert.equal(pushRev.status, 0, pushRev.stderr + pushRev.stdout);
+
+  git(work, 'checkout', 'main');
+  const vlm = runHs(work, ['verify-local-merge', 'main', 'feat/plan-1-sha256-update']);
+  assert.equal(vlm.status, 0, vlm.stderr + vlm.stdout);
+  assert.match(vlm.stdout, /RESULT: PASS/);
+});
+
