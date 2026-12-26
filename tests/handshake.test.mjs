@@ -1,0 +1,493 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const HS_SRC = path.join(REPO_ROOT, 'core/handshake.sh');
+const LOADER_SRC = path.join(REPO_ROOT, 'core/config-loader.mjs');
+const LOCAL_CI_SRC = path.join(REPO_ROOT, 'core/verify-local-ci.sh');
+
+function makeTempDir(prefix = 'ai-wf-hs-') {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function git(cwd, ...args) {
+  return execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+}
+
+function runHs(cwd, args, envExtra = {}) {
+  const env = { ...process.env };
+  delete env.HS_AGENT;
+  delete env.HS_ROLE;
+  delete env.HS_CLAIM;
+  delete env.HS_CI_MODE;
+  delete env.HS_CHECK_KIND;
+  delete env.HS_PHASE;
+  delete env.HS_CONFIG_LOADER;
+  delete env.HS_CONFIG_REF;
+  delete env.HS_DEFAULT_BRANCH;
+  delete env.HS_TZ;
+  delete env.HS_TEST_ALL;
+  delete env.RENDEZVOUS_NOW_EPOCH;
+  Object.assign(env, envExtra);
+  return spawnSync('sh', [path.join(cwd, 'core/handshake.sh'), ...args], {
+    cwd,
+    env,
+    encoding: 'utf8',
+  });
+}
+
+function createFixtureRepo(t, { configOverrides = {}, seedPlanIds = true, seedWorkOrders = true } = {}) {
+  const root = makeTempDir();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const remote = path.join(root, 'remote.git');
+  const work = path.join(root, 'work');
+  const reviewer = path.join(root, 'reviewer');
+  fs.mkdirSync(remote);
+  fs.mkdirSync(work);
+
+  git(remote, 'init', '--bare', '-b', 'main');
+  git(work, 'init', '-b', 'main');
+  git(work, 'config', 'user.email', 'test@example.com');
+  git(work, 'config', 'user.name', 'Test User');
+  git(work, 'remote', 'add', 'origin', remote);
+
+  // Copy core workflow scripts into fixture repo so trusted origin/main extraction is exercised.
+  fs.mkdirSync(path.join(work, 'core'), { recursive: true });
+  fs.copyFileSync(HS_SRC, path.join(work, 'core/handshake.sh'));
+  fs.chmodSync(path.join(work, 'core/handshake.sh'), 0o755);
+  fs.copyFileSync(LOADER_SRC, path.join(work, 'core/config-loader.mjs'));
+  fs.copyFileSync(LOCAL_CI_SRC, path.join(work, 'core/verify-local-ci.sh'));
+  fs.chmodSync(path.join(work, 'core/verify-local-ci.sh'), 0o755);
+
+  const baseConfig = {
+    schemaVersion: 1,
+    project: { name: 'fixture-app', timezone: 'UTC' },
+    branches: { default: 'main', release: 'prod', orders: 'work-orders', planIds: 'plan-ids' },
+    agents: { allowed: ['claude', 'codex', 'antigravity'] },
+    schedule: { dayStartHour: 9, dayEndHour: 1, staleMinutes: 30 },
+    paths: {
+      protected: ['src/billing/**'],
+      trustRoot: ['scripts/deploy/**'],
+      forcedR3: ['src/auth/**'],
+      failClosedPrefixes: ['src/server/'],
+      ordinaryAllowlist: ['src/server/content/'],
+      nonDelegableTopicPatterns: ['\\bpricing\\b', '\\brefunds?\\b'],
+      docsOnly: ['README.md', 'docs/**/*.md'],
+    },
+    ci: {
+      mode: 'local',
+      localGateCommand: 'node -e "const fs=require(\'fs\'); if (!fs.existsSync(\'ok.flag\')) process.exit(1);"',
+      buildCommand: null,
+      lockfilePath: null,
+      installedLockfilePath: null,
+    },
+    policy: {
+      legacyMergeCutoffId: 0,
+      fixedP0Ids: [],
+      newPriorityRuleMinId: 1,
+      decisionBasisPatterns: ['\\bADR-[0-9]+\\b'],
+      requireDeployNo: true,
+      maxRounds: 3,
+      maxStackedChain: 3,
+      maxUnbackfilledSelfReviewR3: 5,
+      promotionStreakThreshold: 3,
+    },
+    ...configOverrides,
+  };
+
+  fs.mkdirSync(path.join(work, '.collab'), { recursive: true });
+  fs.writeFileSync(path.join(work, '.collab/config.json'), JSON.stringify(baseConfig, null, 2));
+  fs.writeFileSync(path.join(work, 'README.md'), '# Fixture\n');
+  fs.writeFileSync(path.join(work, 'ok.flag'), 'ok\n');
+  fs.mkdirSync(path.join(work, 'src/server/content'), { recursive: true });
+  fs.writeFileSync(path.join(work, 'src/server/content/item.mjs'), 'export const item = 1;\n');
+  fs.mkdirSync(path.join(work, 'tests'), { recursive: true });
+  fs.writeFileSync(path.join(work, 'tests/item.test.mjs'), 'export const ok = true;\n');
+
+  git(work, 'add', '.');
+  git(work, 'commit', '-m', 'init fixture');
+  git(work, 'push', '-u', 'origin', 'main');
+
+  const emptyTree = git(work, 'mktree');
+  if (seedPlanIds) {
+    const pidCommit = execFileSync('git', ['commit-tree', emptyTree, '-m', 'plan-id 0: bootstrap'], {
+      cwd: work,
+      encoding: 'utf8',
+    }).trim();
+    git(work, 'push', 'origin', `${pidCommit}:refs/heads/plan-ids`);
+  }
+  if (seedWorkOrders) {
+    const woCommit = execFileSync('git', ['commit-tree', emptyTree, '-m', '[ORDER:INIT] bootstrap'], {
+      cwd: work,
+      encoding: 'utf8',
+    }).trim();
+    git(work, 'push', 'origin', `${woCommit}:refs/heads/work-orders`);
+  }
+
+  git(root, 'clone', remote, reviewer);
+  git(reviewer, 'config', 'user.email', 'reviewer@example.com');
+  git(reviewer, 'config', 'user.name', 'Reviewer');
+
+  return { root, remote, work, reviewer, baseConfig };
+}
+
+function makeOrderText({
+  id,
+  title,
+  branch,
+  writeScope,
+  priority = 'P1',
+  workflow = 'CROSS',
+  risk = 'R1',
+  complexity = 'L2',
+  mergePolicy = 'AUTO_AFTER_PASS',
+  builderModel = 'STANDARD',
+  reviewerModel = 'STANDARD',
+  mergeClass = 'APPROVED_IMPL',
+  reversible = 'YES',
+  decisionBasis = 'ADR-001 approved implementation',
+  decisionNeeded = '',
+  decisionImpact = '',
+  decisionRec = '',
+}) {
+  const lines = [
+    `ID: ${id}`,
+    `TITLE: ${title}`,
+    `PRIORITY: ${priority}`,
+    `BRANCH: ${branch}`,
+    'BASE: main',
+    `WORKFLOW: ${workflow}`,
+    `RISK: ${risk}`,
+    `COMPLEXITY: ${complexity}`,
+    `MERGE_POLICY: ${mergePolicy}`,
+    `BUILDER_MODEL: ${builderModel}`,
+    `REVIEWER_MODEL: ${reviewerModel}`,
+    `WRITE_SCOPE: ${writeScope}`,
+    `MERGE_CLASS: ${mergeClass}`,
+    `REVERSIBLE: ${reversible}`,
+    `DECISION_BASIS: ${decisionBasis}`,
+    'DEPLOY: NO',
+  ];
+  if (mergePolicy === 'HUMAN_APPROVAL') {
+    lines.push(`DECISION_NEEDED: ${decisionNeeded || 'Owner sign-off required'}`);
+    lines.push(`DECISION_IMPACT: ${decisionImpact || 'Sensitive path change'}`);
+    lines.push(`DECISION_RECOMMENDATION: ${decisionRec || 'Review diff manually before merging'}`);
+  }
+  lines.push('', '## Builder', '- Implement scoped change.', '', '## Reviewer', '- Verify scope and tests.', '');
+  return lines.join('\n');
+}
+
+function writeTmp(dir, name, content) {
+  const p = path.join(dir, name);
+  fs.writeFileSync(p, content);
+  return p;
+}
+
+function parseClaimToken(stdout, role) {
+  const re = new RegExp(`^${role.toUpperCase()}_CLAIM:\\s*([0-9a-f]{40})`, 'm');
+  const m = stdout.match(re);
+  return m ? m[1] : '';
+}
+
+test('core shell scripts pass POSIX sh -n syntax checks', () => {
+  for (const script of [HS_SRC, LOCAL_CI_SRC]) {
+    const res = spawnSync('sh', ['-n', script], { encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr);
+  }
+});
+
+test('claim-id, order-post policy checks, and trusted origin/main config enforcement', (t) => {
+  const { root, work } = createFixtureRepo(t);
+
+  // claim-id allocates sequential IDs starting at 1 (no legacy floor 40).
+  const cid1 = runHs(work, ['claim-id', 'Add content item helper'], { HS_AGENT: 'claude' });
+  assert.equal(cid1.status, 0, cid1.stderr + cid1.stdout);
+  assert.match(cid1.stdout, /=== PLAN_ID: 1 ===/);
+  assert.match(cid1.stdout, /BRANCH_PREFIX: feat\/plan-1-/);
+
+  const cid2 = runHs(work, ['claim-id', 'Second order'], { HS_AGENT: 'claude' });
+  assert.equal(cid2.status, 0, cid2.stderr + cid2.stdout);
+  assert.match(cid2.stdout, /=== PLAN_ID: 2 ===/);
+
+  // Valid ID: 1 AUTO_AFTER_PASS order on ordinary allowlisted path succeeds.
+  const ord1 = writeTmp(root, 'ord1.md', makeOrderText({
+    id: '1',
+    title: 'Add content item helper',
+    branch: 'feat/plan-1-content-helper',
+    writeScope: 'src/server/content/item.mjs',
+  }));
+  const post1 = runHs(work, ['order-post', ord1], { HS_AGENT: 'claude' });
+  assert.equal(post1.status, 0, post1.stderr + post1.stdout);
+
+  // Reject protected path on AUTO_AFTER_PASS.
+  const ordProt = writeTmp(root, 'ord-prot.md', makeOrderText({
+    id: '2',
+    title: 'Second order',
+    branch: 'feat/plan-2-billing',
+    writeScope: 'src/billing/charge.mjs',
+  }));
+  const postProt = runHs(work, ['order-post', ordProt], { HS_AGENT: 'claude' });
+  assert.notEqual(postProt.status, 0);
+  assert.match(postProt.stdout + postProt.stderr, /protected|HUMAN_APPROVAL/i);
+
+  // Trusted ref security invariant: tamper with working tree .collab/config.json to drop protected paths.
+  const cfgPath = path.join(work, '.collab/config.json');
+  const origCfg = fs.readFileSync(cfgPath, 'utf8');
+  const tamperedCfg = JSON.parse(origCfg);
+  tamperedCfg.paths.protected = [];
+  tamperedCfg.paths.trustRoot = [];
+  tamperedCfg.paths.forcedR3 = [];
+  tamperedCfg.paths.failClosedPrefixes = [];
+  fs.writeFileSync(cfgPath, JSON.stringify(tamperedCfg, null, 2));
+
+  const postProtTampered = runHs(work, ['order-post', ordProt], { HS_AGENT: 'claude' });
+  assert.notEqual(postProtTampered.status, 0);
+  assert.match(postProtTampered.stdout + postProtTampered.stderr, /protected|HUMAN_APPROVAL/i);
+  fs.writeFileSync(cfgPath, origCfg);
+
+  // Reject R1 touching forcedR3 path.
+  const ordR3 = writeTmp(root, 'ord-r3.md', makeOrderText({
+    id: '2',
+    title: 'Second order',
+    branch: 'feat/plan-2-auth',
+    writeScope: 'src/auth/login.mjs',
+  }));
+  const postR3 = runHs(work, ['order-post', ordR3], { HS_AGENT: 'claude' });
+  assert.notEqual(postR3.status, 0);
+  assert.match(postR3.stdout + postR3.stderr, /forced R3/i);
+
+  // Reject R1 touching unclassified failClosedPrefixes path.
+  const ordUnclass = writeTmp(root, 'ord-unclass.md', makeOrderText({
+    id: '2',
+    title: 'Second order',
+    branch: 'feat/plan-2-unknown',
+    writeScope: 'src/server/unknown/x.mjs',
+  }));
+  const postUnclass = runHs(work, ['order-post', ordUnclass], { HS_AGENT: 'claude' });
+  assert.notEqual(postUnclass.status, 0);
+  assert.match(postUnclass.stdout + postUnclass.stderr, /forced R3/i);
+
+  // Reject trustRoot without R3 + HUMAN_APPROVAL.
+  const ordTrust = writeTmp(root, 'ord-trust.md', makeOrderText({
+    id: '2',
+    title: 'Second order',
+    branch: 'feat/plan-2-deploy',
+    writeScope: 'scripts/deploy/release.sh',
+  }));
+  const postTrust = runHs(work, ['order-post', ordTrust], { HS_AGENT: 'claude' });
+  assert.notEqual(postTrust.status, 0);
+  assert.match(postTrust.stdout + postTrust.stderr, /trust root|HUMAN_APPROVAL/i);
+});
+
+test('dual-agent flow, order-amend, and decision boundary enforcement work end-to-end', (t) => {
+  const { root, work, reviewer } = createFixtureRepo(t);
+
+  assert.equal(runHs(work, ['claim-id', 'Content helper update'], { HS_AGENT: 'claude' }).status, 0);
+  const ordPath = writeTmp(root, 'ord1.md', makeOrderText({
+    id: '1',
+    title: 'Content helper update',
+    branch: 'feat/plan-1-content-update',
+    writeScope: 'src/server/content/item.mjs',
+  }));
+  assert.equal(runHs(work, ['order-post', ordPath], { HS_AGENT: 'claude' }).status, 0);
+
+  // order-peek & order-next builder claude
+  const peek = runHs(work, ['order-peek', 'builder', 'claude'], { HS_AGENT: 'claude' });
+  assert.equal(peek.status, 0, peek.stderr + peek.stdout);
+  assert.match(peek.stdout, /feat\/plan-1-content-update/);
+
+  const bClaim = runHs(work, ['order-next', 'builder', 'claude'], { HS_AGENT: 'claude' });
+  assert.equal(bClaim.status, 0, bClaim.stderr + bClaim.stdout);
+  const bToken = parseClaimToken(bClaim.stdout, 'builder');
+  assert.match(bToken, /^[0-9a-f]{40}$/);
+
+  // Same client (claude) cannot claim reviewer on its own order.
+  const selfRev = runHs(reviewer, ['order-next', 'reviewer', 'claude'], { HS_AGENT: 'claude' });
+  assert.match(selfRev.stdout + selfRev.stderr, /QUEUE_EMPTY|no claimable|identity/i);
+
+  // Different client (codex) claims reviewer cleanly.
+  const rClaim = runHs(reviewer, ['order-next', 'reviewer', 'codex'], { HS_AGENT: 'codex' });
+  assert.equal(rClaim.status, 0, rClaim.stderr + rClaim.stdout);
+  const rToken = parseClaimToken(rClaim.stdout, 'reviewer');
+  assert.match(rToken, /^[0-9a-f]{40}$/);
+
+  const bStart = runHs(work, ['order-start', 'builder', '1', bToken], { HS_AGENT: 'claude' });
+  assert.equal(bStart.status, 0, bStart.stderr + bStart.stdout);
+  const rStart = runHs(reviewer, ['order-start', 'reviewer', '1', rToken], { HS_AGENT: 'codex' });
+  assert.equal(rStart.status, 0, rStart.stderr + rStart.stdout);
+
+  // Builder flow: init-builder, then order-amend --test-scope / --auto-scope.
+  const initB = runHs(work, ['init-builder', 'main', 'feat/plan-1-content-update'], {
+    HS_AGENT: 'claude',
+    HS_CLAIM: bToken,
+  });
+  assert.equal(initB.status, 0, initB.stderr + initB.stdout);
+  const baseSha = git(work, 'rev-parse', 'origin/main');
+
+  // order-amend --test-scope with English ADR-001 basis, and --auto-scope rejecting forcedR3 on R1.
+  git(work, 'fetch', 'origin', 'work-orders');
+  const woTip1 = git(work, 'rev-parse', 'origin/work-orders');
+  const amendTest = runHs(
+    work,
+    ['order-amend', '1', woTip1, 'ADR-001 test coverage expansion', '--test-scope', 'tests/item.test.mjs'],
+    { HS_AGENT: 'claude', HS_CLAIM: bToken },
+  );
+  assert.equal(amendTest.status, 0, amendTest.stderr + amendTest.stdout);
+  git(work, 'fetch', 'origin', 'work-orders');
+  const amendedMd = git(work, 'show', 'origin/work-orders:orders/1.md');
+  assert.match(amendedMd, /\*\*Amendment \d{4}-\d{2}-\d{2}\*\*/);
+  assert.match(amendedMd, /Builder self-serve test scope \(claude\)/);
+  assert.match(amendedMd, /tests\/item\.test\.mjs/);
+
+  const woTip2 = git(work, 'rev-parse', 'origin/work-orders');
+  const amendBadR3 = runHs(
+    work,
+    ['order-amend', '1', woTip2, 'Need auth file', '--auto-scope', 'src/auth/login.mjs'],
+    { HS_AGENT: 'claude', HS_CLAIM: bToken },
+  );
+  assert.notEqual(amendBadR3.status, 0);
+  assert.match(amendBadR3.stdout + amendBadR3.stderr, /forced R3/i);
+
+  // Edit and push-ready.
+  fs.writeFileSync(path.join(work, 'src/server/content/item.mjs'), 'export const item = 2;\n');
+  const readyBody = writeTmp(root, 'ready.txt', '## Manifest\nUpdated item value to 2.\n');
+  const pushReady = runHs(work, ['push-ready', 'feat/plan-1-content-update', '1', 'Update item value', readyBody], {
+    HS_AGENT: 'claude',
+    HS_CLAIM: bToken,
+  });
+  assert.equal(pushReady.status, 0, pushReady.stderr + pushReady.stdout);
+  const readySha = git(work, 'rev-parse', 'HEAD');
+
+  // Reviewer flow: init-reviewer, diff-reviewer, push-review PASS.
+  const initR = runHs(reviewer, ['init-reviewer', 'main', 'feat/plan-1-content-update'], {
+    HS_AGENT: 'codex',
+    HS_CLAIM: rToken,
+  });
+  assert.equal(initR.status, 0, initR.stderr + initR.stdout);
+  const diffR = runHs(reviewer, ['diff-reviewer', 'main', 'feat/plan-1-content-update'], {
+    HS_AGENT: 'codex',
+    HS_CLAIM: rToken,
+  });
+  assert.equal(diffR.status, 0, diffR.stderr + diffR.stdout);
+  assert.match(diffR.stdout, /export const item = 2;/);
+
+  const reviewMsg = writeTmp(root, 'review.txt', [
+    '[REVIEW:PASS] Verified change within scope',
+    '',
+    `READY: ${readySha}`,
+    `BASE: ${baseSha}`,
+    'REVIEWER: codex',
+    'MERGE: squash',
+    'DEPLOY: NO',
+    '',
+    'Looks good.',
+    '',
+  ].join('\n'));
+  const pushRev = runHs(reviewer, ['push-review', 'feat/plan-1-content-update', reviewMsg], {
+    HS_AGENT: 'codex',
+    HS_CLAIM: rToken,
+  });
+  assert.equal(pushRev.status, 0, pushRev.stderr + pushRev.stdout);
+
+  // order-block --kind decision + order-decide enforces topic patterns and delegate spoof guard.
+  const blk = runHs(work, [
+    'order-block', '1', 'Question about pricing tier copy',
+    '--kind', 'decision',
+    '--category', 'copy',
+    '--question', 'Should we update the pricing tier label?',
+    '--options', 'Keep | Change',
+    '--reversible', 'YES',
+    '--recommendation', 'Keep',
+    '--impact', 'Minor copy tweak',
+    '--rollback', 'Revert commit',
+  ], { HS_AGENT: 'claude', HS_CLAIM: bToken });
+  assert.equal(blk.status, 0, blk.stderr + blk.stdout);
+  git(work, 'fetch', 'origin', 'work-orders');
+  const reqSha = git(work, 'log', '-1', '--format=%H', 'origin/work-orders');
+
+  // Enable copy category in trusted main decision rules so boundary test hits topic check (not unenabled-category).
+  git(work, 'checkout', 'main');
+  fs.writeFileSync(path.join(work, '.collab/decision-rules.md'), 'ENABLED_CATEGORIES: copy\n');
+  git(work, 'add', '.collab/decision-rules.md');
+  git(work, 'commit', '-m', 'enable copy category for delegate test');
+  git(work, 'push', 'origin', 'main');
+
+  const decTopic = runHs(reviewer, [
+    'order-decide', '1', reqSha,
+    '--choice', 'Keep',
+    '--reason', 'Matching precedent',
+    '--by', 'delegate',
+    '--basis', 'rule-copy-1',
+  ], { HS_AGENT: 'codex' });
+  assert.notEqual(decTopic.status, 0);
+  assert.match(decTopic.stdout + decTopic.stderr, /owner-only topic/i);
+
+  const decSpoof = runHs(reviewer, [
+    'order-decide', '1', reqSha,
+    '--choice', 'Keep',
+    '--reason', 'Approved by owner confirmation in chat',
+    '--by', 'delegate',
+    '--basis', 'rule-copy-1',
+  ], { HS_AGENT: 'codex' });
+  assert.notEqual(decSpoof.status, 0);
+  assert.match(decSpoof.stdout + decSpoof.stderr, /owner confirmation/i);
+});
+
+test('verify-local-merge runs trusted origin/main verify-local-ci.sh and ignores candidate tampering', (t) => {
+  const { work } = createFixtureRepo(t);
+
+  // Branch 1: passing gate AND tampered candidate core/verify-local-ci.sh (must be ignored!).
+  git(work, 'checkout', '-b', 'feat/pass-tamper');
+  fs.writeFileSync(path.join(work, 'feature.txt'), 'hello\n');
+  fs.writeFileSync(path.join(work, 'core/verify-local-ci.sh'), '#!/bin/sh\nexit 99\n');
+  git(work, 'add', '.');
+  git(work, 'commit', '-m', 'add feature with tampered local ci script');
+  git(work, 'push', 'origin', 'feat/pass-tamper');
+  git(work, 'checkout', 'main');
+
+  const passRes = runHs(work, ['verify-local-merge', 'main', 'feat/pass-tamper']);
+  assert.equal(passRes.status, 0, passRes.stderr + passRes.stdout);
+  assert.match(passRes.stdout, /RESULT: PASS/);
+
+  // Branch 2: failing gate (removes ok.flag).
+  git(work, 'checkout', '-b', 'feat/fail-gate');
+  fs.unlinkSync(path.join(work, 'ok.flag'));
+  git(work, 'add', '-A');
+  git(work, 'commit', '-m', 'break local gate');
+  git(work, 'push', 'origin', 'feat/fail-gate');
+  git(work, 'checkout', 'main');
+
+  const failRes = runHs(work, ['verify-local-merge', 'main', 'feat/fail-gate']);
+  assert.notEqual(failRes.status, 0);
+  assert.match(failRes.stdout + failRes.stderr, /MERGE_BLOCKED_CI/);
+});
+
+test('schedule honors configured project.timezone instead of hardcoded defaults', (t) => {
+  // 2026-06-15T00:30:00Z -> UTC is 00:30 (DAY with night 01:00-09:00),
+  // whereas Asia/Tokyo (UTC+9) is 09:30 (DAY) and America/New_York (UTC-4) is 20:30.
+  // Pick 2026-06-15T02:30:00Z:
+  //   UTC = 02:30 -> inside NIGHT (01:00-09:00)
+  //   Asia/Tokyo (UTC+9) = 11:30 -> inside DAY
+  const fixedEpoch = String(Math.floor(Date.parse('2026-06-15T02:30:00Z') / 1000));
+
+  const utcRepo = createFixtureRepo(t, {
+    configOverrides: { project: { name: 'utc-app', timezone: 'UTC' } },
+  });
+  const tokyoRepo = createFixtureRepo(t, {
+    configOverrides: { project: { name: 'tokyo-app', timezone: 'Asia/Tokyo' } },
+  });
+
+  const utcSched = runHs(utcRepo.work, ['schedule'], { HS_AGENT: 'codex', RENDEZVOUS_NOW_EPOCH: fixedEpoch });
+  assert.equal(utcSched.status, 0, utcSched.stderr + utcSched.stdout);
+  assert.match(utcSched.stdout, /PHASE:\s*NIGHT/);
+
+  const tokyoSched = runHs(tokyoRepo.work, ['schedule'], { HS_AGENT: 'codex', RENDEZVOUS_NOW_EPOCH: fixedEpoch });
+  assert.equal(tokyoSched.status, 0, tokyoSched.stderr + tokyoSched.stdout);
+  assert.match(tokyoSched.stdout, /PHASE:\s*DAY/);
+});

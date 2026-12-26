@@ -950,6 +950,36 @@ export function writeScopeCoversForcedR3(config, scopeCsv) {
   return null;
 }
 
+export function writeScopeTouchesProtected(config, scopeCsv) {
+  const trimmed = String(scopeCsv ?? '').trim();
+  if (!trimmed) return false;
+  if (writeScopeCoversTrustRoot(config, trimmed)) return true;
+
+  const protectedSamples = collectSamples(config.paths.protected);
+  for (const entry of splitScopeCsv(trimmed)) {
+    const norm = normalizePath(entry);
+    if (!norm) continue;
+    if (isProtectedPath(config, norm)) return true;
+    const entryRe = globToRegExp(norm);
+    if (protectedSamples.some((sample) => entryRe.test(sample))) return true;
+    if (isBareParentOfAny(norm, protectedSamples)) return true;
+  }
+  return false;
+}
+
+export function findNonDelegableScopeEntry(config, scopeCsv) {
+  const trimmed = String(scopeCsv ?? '').trim();
+  if (!trimmed) return null;
+  if (writeScopeCoversTrustRoot(config, trimmed)) return 'trust-root';
+  if (writeScopeTouchesProtected(config, trimmed)) return 'protected-path';
+  const r3Hit = writeScopeCoversForcedR3(config, trimmed);
+  if (r3Hit !== null) return `forced-r3:${r3Hit}`;
+  for (const entry of splitScopeCsv(trimmed)) {
+    if (isNonDelegablePath(config, entry)) return entry;
+  }
+  return null;
+}
+
 export function isGlobalInput(config, filePath) {
   const norm = normalizePath(filePath);
   if (!norm) return false;
@@ -996,6 +1026,57 @@ function getByDotPath(obj, dotPath) {
   return cur;
 }
 
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function formatHourHHMM(hour) {
+  return `${String(hour).padStart(2, '0')}00`;
+}
+
+export function getShellVars(config) {
+  const vars = [
+    ['DEFAULT_BRANCH', config.branches.default],
+    ['RELEASE_BRANCH', config.branches.release ?? ''],
+    ['ORDERS_BRANCH', config.branches.orders],
+    ['PLAN_IDS_BRANCH', config.branches.planIds],
+    ['TIMEZONE', config.project.timezone],
+    ['NIGHT_START', formatHourHHMM(config.schedule.dayEndHour)],
+    ['NIGHT_END', formatHourHHMM(config.schedule.dayStartHour)],
+    ['ALLOWED_AGENTS_RE', config.agents.allowed.map(escapeRegExp).join('|')],
+    ['LEGACY_MERGE_CUTOFF_ID', String(config.policy.legacyMergeCutoffId)],
+    ['FIXED_P0_IDS', config.policy.fixedP0Ids.join(',')],
+    ['NEW_PRIORITY_RULE_MIN_ID', String(config.policy.newPriorityRuleMinId)],
+    ['REQUIRE_DEPLOY_NO', config.policy.requireDeployNo ? '1' : '0'],
+    ['MAX_ROUNDS', String(config.policy.maxRounds)],
+    ['MAX_STACKED_CHAIN', String(config.policy.maxStackedChain)],
+    ['MAX_UNBACKFILLED_R3', String(config.policy.maxUnbackfilledSelfReviewR3)],
+    ['CI_MODE', config.ci.mode],
+    ['CI_LOCAL_GATE', config.ci.localGateCommand ?? ''],
+    ['CI_BUILD_CMD', config.ci.buildCommand ?? ''],
+    ['CI_LOCKFILE', config.ci.lockfilePath ?? ''],
+    ['CI_INSTALLED_LOCKFILE', config.ci.installedLockfilePath ?? ''],
+    ['SKILLS_SOURCE_ROOT', config.skills.sourceRoot],
+    ['DECISION_BASIS_RE', config.policy.decisionBasisPatterns.join('|')],
+  ];
+  for (const [k, v] of vars) {
+    if (/[\r\n\t]/.test(v)) {
+      throw new Error(`Config value for ${k} contains forbidden control character`);
+    }
+  }
+  return vars;
+}
+
+const PATH_CHECKS = {
+  'trust-root': isTrustRootPath,
+  protected: isProtectedPath,
+  'forced-r3': isForcedR3Path,
+  'non-delegable': isNonDelegablePath,
+  'auto-scope-forbidden': isWriteScopeForbiddenForAuto,
+  'global-input': isGlobalInput,
+  'docs-only': isDocsOnlyPath,
+};
+
 function parseCliArgs(argv) {
   const opts = {
     cwd: process.cwd(),
@@ -1035,7 +1116,7 @@ function runCli(argv) {
   const { opts, positional } = parseCliArgs(argv);
   const [cmd, arg1, arg2] = positional;
   if (!cmd) {
-    console.error('Usage: config-loader.mjs [--cwd dir] [--git-ref ref] [--config path] [--require-exists] <validate|json|get|check-path|check-scope|check-topic> ...');
+    console.error('Usage: config-loader.mjs [--cwd dir] [--git-ref ref] [--config path] [--require-exists] <validate|json|shell-vars|get|check-path|check-paths|check-scope|check-topic> ...');
     return 2;
   }
 
@@ -1055,6 +1136,13 @@ function runCli(argv) {
     case 'json':
       console.log(JSON.stringify(config, null, 2));
       return 0;
+
+    case 'shell-vars': {
+      for (const [k, v] of getShellVars(config)) {
+        console.log(`${k}\t${v}`);
+      }
+      return 0;
+    }
 
     case 'get': {
       if (!arg1) {
@@ -1082,16 +1170,7 @@ function runCli(argv) {
         console.error('check-path requires <kind> <path>');
         return 2;
       }
-      const checks = {
-        'trust-root': isTrustRootPath,
-        protected: isProtectedPath,
-        'forced-r3': isForcedR3Path,
-        'non-delegable': isNonDelegablePath,
-        'auto-scope-forbidden': isWriteScopeForbiddenForAuto,
-        'global-input': isGlobalInput,
-        'docs-only': isDocsOnlyPath,
-      };
-      const fn = checks[arg1];
+      const fn = PATH_CHECKS[arg1];
       if (!fn) {
         console.error(`Unknown check-path kind: ${arg1}`);
         return 2;
@@ -1099,9 +1178,31 @@ function runCli(argv) {
       return fn(config, arg2) ? 0 : 1;
     }
 
+    case 'check-paths': {
+      if (!arg1) {
+        console.error('check-paths requires <kind> and newline-separated paths on stdin');
+        return 2;
+      }
+      const fn = PATH_CHECKS[arg1];
+      if (!fn) {
+        console.error(`Unknown check-paths kind: ${arg1}`);
+        return 2;
+      }
+      const stdin = fs.readFileSync(0, 'utf8');
+      for (const rawLine of stdin.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        if (fn(config, line)) {
+          console.log(line);
+          return 0;
+        }
+      }
+      return 1;
+    }
+
     case 'check-scope': {
       if (!arg1 || arg2 === undefined) {
-        console.error('check-scope requires <auto-valid|has-trust-root|has-forced-r3> <csv>');
+        console.error('check-scope requires <auto-valid|has-trust-root|touches-protected|has-forced-r3|has-non-delegable> <csv>');
         return 2;
       }
       if (arg1 === 'auto-valid') {
@@ -1113,8 +1214,17 @@ function runCli(argv) {
       if (arg1 === 'has-trust-root') {
         return writeScopeCoversTrustRoot(config, arg2) ? 0 : 1;
       }
+      if (arg1 === 'touches-protected') {
+        return writeScopeTouchesProtected(config, arg2) ? 0 : 1;
+      }
       if (arg1 === 'has-forced-r3') {
         const offender = writeScopeCoversForcedR3(config, arg2);
+        if (offender === null) return 1;
+        console.log(offender);
+        return 0;
+      }
+      if (arg1 === 'has-non-delegable') {
+        const offender = findNonDelegableScopeEntry(config, arg2);
         if (offender === null) return 1;
         console.log(offender);
         return 0;

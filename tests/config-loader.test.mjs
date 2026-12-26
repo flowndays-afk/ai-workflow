@@ -297,4 +297,60 @@ test('CLI subcommands return expected stdout and exit codes (0, 1, 2)', () => {
 
   const badCfg = runCli(['--config', 'config/examples/missing.json', '--require-exists', 'check-path', 'protected', 'AGENTS.md']);
   assert.equal(badCfg.status, 2);
+
+  // shell-vars emits safe KEY<TAB>VALUE pairs for shell consumption.
+  const sv = runCli([...cfgArg, 'shell-vars']);
+  assert.equal(sv.status, 0);
+  const svMap = Object.fromEntries(sv.stdout.trim().split('\n').map((line) => {
+    const idx = line.indexOf('\t');
+    return [line.slice(0, idx), line.slice(idx + 1)];
+  }));
+  assert.equal(svMap.DEFAULT_BRANCH, 'main');
+  assert.equal(svMap.RELEASE_BRANCH, 'prod');
+  assert.equal(svMap.NIGHT_START, '0100');
+  assert.equal(svMap.NIGHT_END, '0900');
+  assert.equal(svMap.ALLOWED_AGENTS_RE, 'claude|codex|antigravity');
+  assert.equal(svMap.LEGACY_MERGE_CUTOFF_ID, '0');
+  assert.equal(svMap.NEW_PRIORITY_RULE_MIN_ID, '1');
+  assert.equal(svMap.CI_LOCKFILE, 'package-lock.json');
+  assert.equal(svMap.CI_INSTALLED_LOCKFILE, 'node_modules/.package-lock.json');
+  assert.equal(svMap.DECISION_BASIS_RE, '\\bDEC-[0-9]+\\b');
+
+  // check-paths reads newline-separated paths from stdin and prints first hit.
+  const cpHit = spawnSync(process.execPath, [CLI_PATH, ...cfgArg, 'check-paths', 'forced-r3'], {
+    cwd: REPO_ROOT,
+    input: 'src/server/content/a.ts\nsrc/server/auth/login.ts\nsrc/server/quota/check.ts\n',
+    encoding: 'utf8',
+  });
+  assert.equal(cpHit.status, 0);
+  assert.equal(cpHit.stdout.trim(), 'src/server/auth/login.ts');
+
+  const cpMiss = spawnSync(process.execPath, [CLI_PATH, ...cfgArg, 'check-paths', 'forced-r3'], {
+    cwd: REPO_ROOT,
+    input: 'src/server/content/a.ts\ndocs/guide.md\n',
+    encoding: 'utf8',
+  });
+  assert.equal(cpMiss.status, 1);
+
+  assert.equal(runCli([...cfgArg, 'check-paths', 'nope']).status, 2);
+
+  // touches-protected and has-non-delegable
+  assert.equal(runCli([...cfgArg, 'check-scope', 'touches-protected', 'src/server/content/a.ts']).status, 1);
+  assert.equal(runCli([...cfgArg, 'check-scope', 'touches-protected', 'src/server/billing/charge.ts']).status, 0);
+  assert.equal(runCli([...cfgArg, 'check-scope', 'touches-protected', 'scripts/deploy']).status, 0);
+  assert.equal(runCli([...cfgArg, 'check-scope', 'touches-protected', 'src/server/bill*']).status, 0);
+
+  assert.equal(runCli([...cfgArg, 'check-scope', 'has-non-delegable', 'src/server/content/a.ts']).status, 1);
+  const ndTrust = runCli([...cfgArg, 'check-scope', 'has-non-delegable', 'scripts/deploy/run.mjs']);
+  assert.equal(ndTrust.status, 0);
+  assert.equal(ndTrust.stdout.trim(), 'trust-root');
+  const ndProt = runCli([...cfgArg, 'check-scope', 'has-non-delegable', 'src/server/billing/x.ts']);
+  assert.equal(ndProt.status, 0);
+  assert.equal(ndProt.stdout.trim(), 'protected-path');
+  const ndR3 = runCli([...cfgArg, 'check-scope', 'has-non-delegable', 'src/server/auth/x.ts']);
+  assert.equal(ndR3.status, 0);
+  assert.match(ndR3.stdout.trim(), /^forced-r3:/);
+  const ndExtra = runCli([...cfgArg, 'check-scope', 'has-non-delegable', 'src/app/pricing/page.tsx']);
+  assert.equal(ndExtra.status, 0);
+  assert.equal(ndExtra.stdout.trim(), 'src/app/pricing/page.tsx');
 });
