@@ -10,6 +10,10 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export const CONFIG_DEFAULT_RELPATH = '.collab/config.json';
+export const CONFIG_CANDIDATE_RELPATHS = Object.freeze([
+  'workflow.config.json',
+  '.collab/config.json',
+]);
 
 /** Non-removable security floor always unioned into paths.protected. */
 export const BASE_PROTECTED_PATHS = Object.freeze([
@@ -22,6 +26,7 @@ export const BASE_PROTECTED_PATHS = Object.freeze([
   '.claude/**',
   '.collab',
   '.collab/**',
+  'workflow.config.json',
   '.github',
   '.github/**',
   'ops/agent-skills',
@@ -140,6 +145,7 @@ export const DEFAULT_CONFIG = deepFreeze({
     decisionAgent: false,
     dashboard: false,
     selfReviewFallback: false,
+    singleVendorR3Preauthorized: false,
     bypassGrants: false,
     minorFixAfterPass: true,
     reviewCarryover: true,
@@ -160,6 +166,24 @@ export const DEFAULT_CONFIG = deepFreeze({
     lenses: [],
     domains: [],
   },
+  models: {
+    defaultTopology: 'cross-vendor',
+    profiles: {},
+  },
+  governance: {
+    policyVersion: '1',
+    rulesPath: 'ops/agent-skills/core/decision-agent/references/rules.md',
+    replayIntervalOrders: 20,
+  },
+  state: {
+    backend: 'git-ledger',
+    sqlitePath: null,
+  },
+  e2e: {
+    command: null,
+    browser: null,
+    timeoutSeconds: 300,
+  },
 });
 
 const TOP_LEVEL_KEYS = new Set([
@@ -175,6 +199,10 @@ const TOP_LEVEL_KEYS = new Set([
   'features',
   'dashboard',
   'skills',
+  'models',
+  'governance',
+  'state',
+  'e2e',
 ]);
 
 const SECTION_ALLOWED_KEYS = {
@@ -221,6 +249,7 @@ const SECTION_ALLOWED_KEYS = {
     'decisionAgent',
     'dashboard',
     'selfReviewFallback',
+    'singleVendorR3Preauthorized',
     'bypassGrants',
     'minorFixAfterPass',
     'reviewCarryover',
@@ -241,6 +270,10 @@ const SECTION_ALLOWED_KEYS = {
     'lenses',
     'domains',
   ]),
+  models: new Set(['defaultTopology', 'profiles']),
+  governance: new Set(['policyVersion', 'rulesPath', 'replayIntervalOrders']),
+  state: new Set(['backend', 'sqlitePath']),
+  e2e: new Set(['command', 'browser', 'timeoutSeconds']),
 };
 
 /**
@@ -590,6 +623,55 @@ export function validateConfigObject(raw) {
     }
   }
 
+  if (isPlainObject(raw.models)) {
+    const m = raw.models;
+    const validTopologies = new Set(['cross-vendor', 'same-vendor-cross-model', 'same-vendor-isolated-session']);
+    if (m.defaultTopology !== undefined && !validTopologies.has(m.defaultTopology)) {
+      errors.push('models.defaultTopology: expected cross-vendor, same-vendor-cross-model, or same-vendor-isolated-session');
+    }
+    if (m.profiles !== undefined) {
+      if (!isPlainObject(m.profiles)) {
+        errors.push('models.profiles: expected object');
+      } else {
+        for (const [profileName, profile] of Object.entries(m.profiles)) {
+          const pField = `models.profiles.${profileName}`;
+          if (!isPlainObject(profile)) {
+            errors.push(`${pField}: expected object`);
+            continue;
+          }
+          checkUnknownKeys(profile, new Set(['vendor', 'model', 'tier']), `${pField}.`, errors);
+          checkString(profile.vendor, `${pField}.vendor`, errors, { nonEmpty: true });
+          checkString(profile.model, `${pField}.model`, errors, { nonEmpty: true });
+          if (profile.tier !== undefined && profile.tier !== 'STANDARD' && profile.tier !== 'ADVANCED') {
+            errors.push(`${pField}.tier: expected "STANDARD" or "ADVANCED"`);
+          }
+        }
+      }
+    }
+  }
+
+  if (isPlainObject(raw.governance)) {
+    const g = raw.governance;
+    if (g.policyVersion !== undefined) checkString(g.policyVersion, 'governance.policyVersion', errors, { nonEmpty: true });
+    if (g.rulesPath !== undefined) checkString(g.rulesPath, 'governance.rulesPath', errors, { nonEmpty: true });
+    if (g.replayIntervalOrders !== undefined) checkInteger(g.replayIntervalOrders, 'governance.replayIntervalOrders', errors, { min: 1 });
+  }
+
+  if (isPlainObject(raw.state)) {
+    const st = raw.state;
+    if (st.backend !== undefined && st.backend !== 'git-ledger' && st.backend !== 'sqlite-wal') {
+      errors.push('state.backend: expected "git-ledger" or "sqlite-wal"');
+    }
+    if (st.sqlitePath !== undefined) checkString(st.sqlitePath, 'state.sqlitePath', errors, { allowNull: true });
+  }
+
+  if (isPlainObject(raw.e2e)) {
+    const e = raw.e2e;
+    if (e.command !== undefined) checkString(e.command, 'e2e.command', errors, { allowNull: true });
+    if (e.browser !== undefined) checkString(e.browser, 'e2e.browser', errors, { allowNull: true });
+    if (e.timeoutSeconds !== undefined) checkInteger(e.timeoutSeconds, 'e2e.timeoutSeconds', errors, { min: 10 });
+  }
+
   return { ok: errors.length === 0, errors };
 }
 
@@ -699,6 +781,24 @@ export function mergeConfig(userConfig = {}) {
       lenses: [...(input.skills?.lenses ?? DEFAULT_CONFIG.skills.lenses)],
       domains: (input.skills?.domains ?? DEFAULT_CONFIG.skills.domains).map((d) => ({ ...d })),
     },
+    models: {
+      defaultTopology: input.models?.defaultTopology ?? DEFAULT_CONFIG.models.defaultTopology,
+      profiles: Object.fromEntries(
+        Object.entries(input.models?.profiles ?? {}).map(([k, v]) => [k, { ...v }]),
+      ),
+    },
+    governance: {
+      ...DEFAULT_CONFIG.governance,
+      ...(input.governance ?? {}),
+    },
+    state: {
+      ...DEFAULT_CONFIG.state,
+      ...(input.state ?? {}),
+    },
+    e2e: {
+      ...DEFAULT_CONFIG.e2e,
+      ...(input.e2e ?? {}),
+    },
   });
 }
 
@@ -713,14 +813,20 @@ function assertSafeConfigRelPath(configPath) {
 /**
  * Load and validate configuration either from a trusted Git ref or the filesystem.
  * When gitRef is provided, working tree files are never read.
+ * When configPath is omitted/null, probes workflow.config.json and .collab/config.json
+ * and fails closed if both exist.
  */
 export function loadConfig({
   cwd = process.cwd(),
   gitRef = null,
-  configPath = CONFIG_DEFAULT_RELPATH,
+  configPath = null,
   requireExists = false,
 } = {}) {
-  const relPath = assertSafeConfigRelPath(configPath);
+  const explicit = configPath !== null && configPath !== undefined && String(configPath).trim() !== '';
+  const candidates = explicit
+    ? [assertSafeConfigRelPath(configPath)]
+    : [...CONFIG_CANDIDATE_RELPATHS];
+  let relPath = candidates[0];
   let text = null;
 
   if (gitRef !== null && gitRef !== undefined && gitRef !== '') {
@@ -738,32 +844,48 @@ export function loadConfig({
       throw new Error(`Invalid git ref "${ref}": ${String(err.stderr || err.message).trim()}`);
     }
 
-    const lsOut = git('ls-tree', ref, '--', relPath).trim();
-    if (!lsOut) {
+    const found = [];
+    for (const cand of candidates) {
+      const lsOut = git('ls-tree', ref, '--', cand).trim();
+      if (lsOut) found.push({ cand, lsOut });
+    }
+    if (found.length > 1) {
+      throw new Error(`Ambiguous config at ${ref}: both ${found.map((f) => f.cand).join(' and ')} exist; keep one or pass --config`);
+    }
+    if (found.length === 0) {
       if (requireExists) {
-        throw new Error(`Config not found at ${ref}:${relPath}`);
+        throw new Error(`Config not found at ${ref}:${candidates.join(' or ')}`);
       }
       return mergeConfig({});
     }
-    const mode = lsOut.split(/\s+/)[0];
+    relPath = found[0].cand;
+    const mode = found[0].lsOut.split(/\s+/)[0];
     if (mode !== '100644' && mode !== '100755') {
       throw new Error(`Refusing non-regular file mode ${mode} at ${ref}:${relPath}`);
     }
     text = git('show', `${ref}:${relPath}`);
   } else {
-    const absPath = path.resolve(cwd, relPath);
-    let stat;
-    try {
-      stat = fs.lstatSync(absPath);
-    } catch (err) {
-      if (err && err.code === 'ENOENT') {
-        if (requireExists) {
-          throw new Error(`Config not found: ${relPath}`);
-        }
-        return mergeConfig({});
+    const found = [];
+    for (const cand of candidates) {
+      const absPath = path.resolve(cwd, cand);
+      try {
+        const stat = fs.lstatSync(absPath);
+        found.push({ cand, absPath, stat });
+      } catch (err) {
+        if (!err || err.code !== 'ENOENT') throw err;
       }
-      throw err;
     }
+    if (found.length > 1) {
+      throw new Error(`Ambiguous config: both ${found.map((f) => f.cand).join(' and ')} exist; keep one or pass --config`);
+    }
+    if (found.length === 0) {
+      if (requireExists) {
+        throw new Error(`Config not found: ${candidates.join(' or ')}`);
+      }
+      return mergeConfig({});
+    }
+    relPath = found[0].cand;
+    const { absPath, stat } = found[0];
     if (stat.isSymbolicLink()) {
       throw new Error(`Refusing symlink config file: ${relPath}`);
     }
@@ -1058,6 +1180,8 @@ export function getShellVars(config) {
     ['CI_INSTALLED_LOCKFILE', config.ci.installedLockfilePath ?? ''],
     ['SKILLS_SOURCE_ROOT', config.skills.sourceRoot],
     ['DECISION_BASIS_RE', config.policy.decisionBasisPatterns.join('|')],
+    ['SINGLE_VENDOR_R3_PREAUTH', config.features.singleVendorR3Preauthorized ? '1' : '0'],
+    ['GOVERNANCE_RULES_PATH', config.governance.rulesPath],
   ];
   for (const [k, v] of vars) {
     if (/[\r\n\t]/.test(v)) {
@@ -1081,7 +1205,7 @@ function parseCliArgs(argv) {
   const opts = {
     cwd: process.cwd(),
     gitRef: null,
-    configPath: CONFIG_DEFAULT_RELPATH,
+    configPath: null,
     requireExists: false,
     requireNonEmpty: false,
   };

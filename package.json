@@ -13,7 +13,7 @@
     "node": ">=20.0.0"
   },
   "scripts": {
-    "syntax-check": "sh -n core/handshake.sh && sh -n core/verify-local-ci.sh",
+    "syntax-check": "sh -n core/handshake.sh && sh -n core/verify-local-ci.sh && for f in core/*.mjs scripts/*.mjs; do node --check \"$f\" || exit 1; done",
     "test": "node --test 'tests/**/*.test.mjs'",
     "leak-check": "node scripts/leak-check.mjs",
     "validate-examples": "node scripts/validate-examples.mjs",

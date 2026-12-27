@@ -141,6 +141,8 @@ hs_load_config_vars() {
       CI_INSTALLED_LOCKFILE) _CFG_CI_INSTALLED_LOCKFILE="$_hlcv_v" ;;
       SKILLS_SOURCE_ROOT) _CFG_SKILLS_SOURCE_ROOT="$_hlcv_v" ;;
       DECISION_BASIS_RE) _CFG_DECISION_BASIS_RE="$_hlcv_v" ;;
+      SINGLE_VENDOR_R3_PREAUTH) _CFG_SINGLE_VENDOR_R3_PREAUTH="$_hlcv_v" ;;
+      GOVERNANCE_RULES_PATH) _CFG_GOVERNANCE_RULES_PATH="$_hlcv_v" ;;
     esac
   done <<EOF
 $_hlcv_out
@@ -170,6 +172,8 @@ _CFG_CI_LOCKFILE=""
 _CFG_CI_INSTALLED_LOCKFILE=""
 _CFG_SKILLS_SOURCE_ROOT="ops/agent-skills"
 _CFG_DECISION_BASIS_RE=""
+_CFG_SINGLE_VENDOR_R3_PREAUTH="0"
+_CFG_GOVERNANCE_RULES_PATH="ops/agent-skills/core/decision-agent/references/rules.md"
 
 case "$CMD" in
   help|-h|--help) ;;
@@ -185,6 +189,8 @@ HS_MAX_STACKED_CHAIN="${_CFG_MAX_STACKED_CHAIN:-3}"
 HS_MAX_UNBACKFILLED_R3="${_CFG_MAX_UNBACKFILLED_R3:-5}"
 HS_SKILLS_SOURCE_ROOT="${_CFG_SKILLS_SOURCE_ROOT:-ops/agent-skills}"
 HS_DECISION_BASIS_RE="${_CFG_DECISION_BASIS_RE:-}"
+HS_SINGLE_VENDOR_R3_PREAUTH="${_CFG_SINGLE_VENDOR_R3_PREAUTH:-0}"
+HS_GOVERNANCE_RULES_PATH="${_CFG_GOVERNANCE_RULES_PATH:-ops/agent-skills/core/decision-agent/references/rules.md}"
 HS_CI_MODE_DEFAULT="${_CFG_CI_MODE:-local}"
 
 # The ordinary work-order runner must never write a default or release branch.
@@ -1233,19 +1239,20 @@ add_day_seconds() {
   ' "$_zad_start" "$_zad_need"
 }
 
-# Prints "is_self<TAB>alt_model<TAB>builder_model" for a reviewer claim commit SHA.
+# Prints "is_self<TAB>alt_model<TAB>builder_model<TAB>owner_only_client" for a reviewer claim commit SHA.
 self_review_take_info() {
   _srt_claim="$1"
-  [ -n "$_srt_claim" ] || { printf '0\t\t\n'; return 0; }
+  [ -n "$_srt_claim" ] || { printf '0\t\t\t\n'; return 0; }
   git show -s --format=%B "$_srt_claim" 2>/dev/null | awk '
-    BEGIN { sr="0"; am=""; bm="" }
+    BEGIN { sr="0"; am=""; bm=""; ooc="" }
     {
       line=$0; sub(/\r$/, "", line)
       if (line=="self_review=true") sr="1"
       else if (line ~ /^self_review_alt_model=/) { am=substr(line, 23) }
       else if (line ~ /^self_review_builder_model=/) { bm=substr(line, 27) }
+      else if (line ~ /^owner_only_client=/) { ooc=substr(line, 19) }
     }
-    END { printf "%s\t%s\t%s\n", sr, am, bm }'
+    END { printf "%s\t%s\t%s\t%s\n", sr, am, bm, ooc }'
 }
 
 normalize_model_name() {
@@ -1286,6 +1293,8 @@ self_review_eval() {
   _sre_phase=$(schedule_phase "$_sre_now")
   _sre_policy=$(order_header_field "$_sre_tip" "$_sre_id" MERGE_POLICY)
   _sre_scope=$(order_header_field "$_sre_tip" "$_sre_id" WRITE_SCOPE)
+  _sre_risk=$(order_header_field "$_sre_tip" "$_sre_id" RISK)
+  _sre_wf=$(order_header_field "$_sre_tip" "$_sre_id" WORKFLOW)
   if [ "$_sre_policy" = "HUMAN_APPROVAL" ] || order_touches_protected "$_sre_scope"; then
     printf 'SELF_REVIEW_ELIGIBLE: NO\nREASON: protected-or-human-approval\nPHASE: %s\n' "$_sre_phase"
     return 0
@@ -1391,6 +1400,13 @@ self_review_eval() {
     printf 'SELF_REVIEW_ELIGIBLE: YES\nREASON: owner-only-client\nWAIT_START_EPOCH: %s\nDAY_ELAPSED_SEC: %s\nDEADLINE_EPOCH: %s\nPHASE: %s\n' \
       "$_sre_wait_start" "$_sre_day_elapsed" "$_sre_deadline" "$_sre_phase"
     return 0
+  fi
+  if [ "$_sre_risk" = "R3" ] || [ "$_sre_wf" = "CRITICAL" ]; then
+    if [ "${HS_SINGLE_VENDOR_R3_PREAUTH:-0}" != "1" ]; then
+      printf 'SELF_REVIEW_ELIGIBLE: NO\nREASON: r3-requires-explicit-preauthorization\nWAIT_START_EPOCH: %s\nDAY_ELAPSED_SEC: %s\nDEADLINE_EPOCH: %s\nPHASE: %s\n' \
+        "$_sre_wait_start" "$_sre_day_elapsed" "$_sre_deadline" "$_sre_phase"
+      return 0
+    fi
   fi
   if [ "$_sre_phase" = "NIGHT" ]; then
     printf 'SELF_REVIEW_ELIGIBLE: NO\nREASON: night-phase\nWAIT_START_EPOCH: %s\nDAY_ELAPSED_SEC: %s\nDEADLINE_EPOCH: %s\nPHASE: %s\n' \
@@ -3156,11 +3172,12 @@ review_carries_over() {
   _rc_root=$(git rev-parse --show-toplevel) && _rc_dir=$(mktemp -d) || return 1
   _rc_out=""
   # Never run the candidate's or the workspace's copy.
-  if hs_extract_trusted_file "$2" "$_rc_dir/review-carryover.mjs" scripts/review-carryover.mjs core/review-carryover.mjs >/dev/null; then
+  if hs_extract_trusted_file "$2" "$_rc_dir/review-carryover.mjs" scripts/review-carryover.mjs core/review-carryover.mjs >/dev/null && \
+     hs_extract_trusted_file "$2" "$_rc_dir/config-loader.mjs" core/config-loader.mjs scripts/collab/config-loader.mjs .agents/skills/git-handshake/scripts/config-loader.mjs >/dev/null; then
     _rc_out=$(cd "$_rc_root" && env -u NODE_OPTIONS -u NODE_PATH node "$_rc_dir/review-carryover.mjs" \
       --base "$1" --main "$2" --ready "$3" 2>/dev/null) || _rc_out="CARRYOVER_NO ${_rc_out:-checker failed}"
   else
-    _rc_out='CARRYOVER_NO checker missing on main'
+    _rc_out='CARRYOVER_NO checker or config-loader missing on main'
   fi
   rm -rf "$_rc_dir"
   case "$_rc_out" in
@@ -3387,6 +3404,7 @@ EOF
       _sr_flag=$(printf '%s' "$_sr_info" | cut -f1)
       _sr_alt=$(printf '%s' "$_sr_info" | cut -f2)
       _sr_bm=$(printf '%s' "$_sr_info" | cut -f3)
+      _sr_ooc=$(printf '%s' "$_sr_info" | cut -f4)
       if [ "$_sr_flag" != "1" ] || [ -z "$_b_claim" ] || [ -z "$_r_claim" ] || [ "$_b_claim" = "$_r_claim" ]; then
         echo '=== MERGE_BLOCKED: identity conflict (builder equals reviewer) ==='
         exit 1
@@ -3396,6 +3414,12 @@ EOF
         exit 1
       fi
       if [ "$_workflow" = "CRITICAL" ] || [ "$_risk" = "R3" ]; then
+        if [ "${HS_SINGLE_VENDOR_R3_PREAUTH:-0}" != "1" ] && \
+           ! owner_only_client_active "$_ledger" "$_matched_id" "$_r_agent" && \
+           { [ -z "$_sr_ooc" ] || [ "$_sr_ooc" = "none" ] || is_placeholder_value "$_sr_ooc"; }; then
+          echo '=== MERGE_BLOCKED: R3 self-review requires explicit preauthorization or owner-only-client authorization ==='
+          exit 1
+        fi
         _sr_alt_n=$(normalize_model_name "$_sr_alt")
         _sr_bm_n=$(normalize_model_name "$_sr_bm")
         if [ -z "$_sr_alt_n" ] || is_placeholder_value "$_sr_alt" || [ -z "$_sr_bm_n" ] || is_placeholder_value "$_sr_bm" || [ "$_sr_alt_n" = "$_sr_bm_n" ]; then
@@ -4846,8 +4870,8 @@ case "$CMD" in
       _sr_bm="${HS_SELF_REVIEW_BUILDER_MODEL:-}"
       if [ "$_sr_risk" = "R3" ] || [ "$_sr_wf" = "CRITICAL" ]; then
         _sr_r3_cnt=$(unbackfilled_r3_self_review_count "$TIP" "$ID")
-        if [ "${_sr_r3_cnt:-0}" -ge 5 ]; then
-          order_conflict "self-review R3 unbackfilled cap reached ($_sr_r3_cnt/5); backfill existing merged self-reviews first"
+        if [ "${_sr_r3_cnt:-0}" -ge "$HS_MAX_UNBACKFILLED_R3" ]; then
+          order_conflict "self-review R3 unbackfilled cap reached ($_sr_r3_cnt/$HS_MAX_UNBACKFILLED_R3); backfill existing merged self-reviews first"
         fi
         _sr_alt_n=$(normalize_model_name "$_sr_alt")
         _sr_bm_n=$(normalize_model_name "$_sr_bm")

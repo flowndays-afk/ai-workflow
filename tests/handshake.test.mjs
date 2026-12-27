@@ -10,6 +10,7 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..
 const HS_SRC = path.join(REPO_ROOT, 'core/handshake.sh');
 const LOADER_SRC = path.join(REPO_ROOT, 'core/config-loader.mjs');
 const LOCAL_CI_SRC = path.join(REPO_ROOT, 'core/verify-local-ci.sh');
+const CARRYOVER_SRC = path.join(REPO_ROOT, 'core/review-carryover.mjs');
 
 function makeTempDir(prefix = 'ai-wf-hs-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -64,6 +65,7 @@ function createFixtureRepo(t, { configOverrides = {}, seedPlanIds = true, seedWo
   fs.copyFileSync(LOADER_SRC, path.join(work, 'core/config-loader.mjs'));
   fs.copyFileSync(LOCAL_CI_SRC, path.join(work, 'core/verify-local-ci.sh'));
   fs.chmodSync(path.join(work, 'core/verify-local-ci.sh'), 0o755);
+  fs.copyFileSync(CARRYOVER_SRC, path.join(work, 'core/review-carryover.mjs'));
 
   const baseConfig = {
     schemaVersion: 1,
@@ -577,4 +579,163 @@ test('handshake.sh supports SHA-256 Git repositories end-to-end', (t) => {
   assert.equal(vlm.status, 0, vlm.stderr + vlm.stdout);
   assert.match(vlm.stdout, /RESULT: PASS/);
 });
+
+test('R3 single-vendor self-review requires explicit preauthorization or owner-only-client quote', (t) => {
+  const readyEpoch = Math.floor(Date.parse('2026-06-15T10:00:00Z') / 1000);
+  const afterWaitEpoch = String(readyEpoch + 7200);
+
+  const setupR3Order = (preauth) => {
+    const { root, work } = createFixtureRepo(t, {
+      configOverrides: {
+        features: { singleVendorR3Preauthorized: preauth },
+      },
+    });
+    assert.equal(runHs(work, ['claim-id', 'Auth token check'], { HS_AGENT: 'claude' }).status, 0);
+    const ordPath = writeTmp(root, 'ord-r3.md', makeOrderText({
+      id: '1',
+      title: 'Auth token check',
+      branch: 'feat/plan-1-auth-check',
+      writeScope: 'src/auth/login.mjs',
+      workflow: 'CRITICAL',
+      risk: 'R3',
+      builderModel: 'ADVANCED',
+      reviewerModel: 'ADVANCED',
+      decisionBasis: 'ADR-012 approved auth hardening',
+    }));
+    assert.equal(runHs(work, ['order-post', ordPath], { HS_AGENT: 'claude' }).status, 0);
+    const bClaim = runHs(work, ['order-next', 'builder', 'claude'], { HS_AGENT: 'claude' });
+    assert.equal(bClaim.status, 0, bClaim.stderr + bClaim.stdout);
+    const bToken = parseClaimToken(bClaim.stdout, 'builder');
+    assert.equal(runHs(work, ['order-start', 'builder', '1', bToken], { HS_AGENT: 'claude' }).status, 0);
+    assert.equal(runHs(work, ['init-builder', 'main', 'feat/plan-1-auth-check'], { HS_AGENT: 'claude', HS_CLAIM: bToken }).status, 0);
+
+    fs.mkdirSync(path.join(work, 'src/auth'), { recursive: true });
+    fs.writeFileSync(path.join(work, 'src/auth/login.mjs'), 'export const auth = true;\n');
+    const readyBody = writeTmp(root, 'ready-r3.txt', '## Manifest\nAdded auth check.\n');
+    const dateIso = new Date(readyEpoch * 1000).toISOString();
+    const pushReady = runHs(work, ['push-ready', 'feat/plan-1-auth-check', '1', 'Auth check', readyBody], {
+      HS_AGENT: 'claude',
+      HS_CLAIM: bToken,
+      GIT_AUTHOR_DATE: dateIso,
+      GIT_COMMITTER_DATE: dateIso,
+    });
+    assert.equal(pushReady.status, 0, pushReady.stderr + pushReady.stdout);
+    return { root, work };
+  };
+
+  // Default (preauth=false): 60m daytime wait MUST NOT auto-authorize R3 single-vendor self-review.
+  const denied = setupR3Order(false);
+  const statusDenied = runHs(
+    denied.work,
+    ['self-review-status', '1', 'feat/plan-1-auth-check', 'main', 'claude'],
+    { HS_AGENT: 'claude', RENDEZVOUS_NOW_EPOCH: afterWaitEpoch },
+  );
+  assert.equal(statusDenied.status, 0, statusDenied.stderr + statusDenied.stdout);
+  assert.match(statusDenied.stdout, /SELF_REVIEW_ELIGIBLE:\s*NO/);
+  assert.match(statusDenied.stdout, /REASON:\s*r3-requires-explicit-preauthorization/);
+
+  const claimDenied = runHs(
+    denied.work,
+    ['order-take', 'reviewer', 'claude', '1'],
+    {
+      HS_AGENT: 'claude',
+      HS_SELF_REVIEW: '1',
+      HS_SELF_REVIEW_BUILDER_MODEL: 'model-a-adv',
+      HS_SELF_REVIEW_MODEL: 'model-b-adv',
+      RENDEZVOUS_NOW_EPOCH: afterWaitEpoch,
+    },
+  );
+  assert.notEqual(claimDenied.status, 0);
+  assert.match(claimDenied.stderr + claimDenied.stdout, /r3-requires-explicit-preauthorization/);
+
+  // Explicit owner-only-client quote allows R3 self-review with two distinct ADVANCED models.
+  const claimQuote = runHs(
+    denied.work,
+    ['order-take', 'reviewer', 'claude', '1'],
+    {
+      HS_AGENT: 'claude',
+      HS_SELF_REVIEW: '1',
+      HS_SELF_REVIEW_OWNER_QUOTE: 'Owner explicitly approved single-client fallback for order 1',
+      HS_SELF_REVIEW_BUILDER_MODEL: 'model-a-adv',
+      HS_SELF_REVIEW_MODEL: 'model-b-adv',
+      RENDEZVOUS_NOW_EPOCH: afterWaitEpoch,
+    },
+  );
+  assert.equal(claimQuote.status, 0, claimQuote.stderr + claimQuote.stdout);
+  assert.match(claimQuote.stdout, /self_review=true/);
+
+  // Preauthorized repo config also allows R3 single-vendor after 60m daytime wait.
+  const allowed = setupR3Order(true);
+  const statusAllowed = runHs(
+    allowed.work,
+    ['self-review-status', '1', 'feat/plan-1-auth-check', 'main', 'claude'],
+    { HS_AGENT: 'claude', RENDEZVOUS_NOW_EPOCH: afterWaitEpoch },
+  );
+  assert.equal(statusAllowed.status, 0, statusAllowed.stderr + statusAllowed.stdout);
+  assert.match(statusAllowed.stdout, /SELF_REVIEW_ELIGIBLE:\s*YES/);
+  assert.match(statusAllowed.stdout, /REASON:\s*day-wait-exceeded/);
+});
+
+test('handshake.sh review-carryover extracts both review-carryover.mjs and config-loader.mjs on SHA-256 repo', (t) => {
+  const { root, work, reviewer } = createFixtureRepo(t, { objectFormat: 'sha256' });
+  const fakeBin = path.join(root, 'fake-bin');
+  fs.mkdirSync(fakeBin, { recursive: true });
+  const ghShim = path.join(fakeBin, 'gh');
+  fs.writeFileSync(ghShim, '#!/bin/sh\necho "FAKE_GH_CALLED $*"\nexit 9\n');
+  fs.chmodSync(ghShim, 0o755);
+
+  assert.equal(runHs(work, ['claim-id', 'Carryover test'], { HS_AGENT: 'claude' }).status, 0);
+  const ordPath = writeTmp(root, 'ord-co.md', makeOrderText({
+    id: '1',
+    title: 'Carryover test',
+    branch: 'feat/plan-1-carryover',
+    writeScope: 'src/server/content/item.mjs',
+  }));
+  assert.equal(runHs(work, ['order-post', ordPath], { HS_AGENT: 'claude' }).status, 0);
+  const bClaim = runHs(work, ['order-next', 'builder', 'claude'], { HS_AGENT: 'claude' });
+  const bToken = parseClaimToken(bClaim.stdout, 'builder');
+  const rClaim = runHs(reviewer, ['order-next', 'reviewer', 'codex'], { HS_AGENT: 'codex' });
+  const rToken = parseClaimToken(rClaim.stdout, 'reviewer');
+  assert.equal(runHs(work, ['order-start', 'builder', '1', bToken], { HS_AGENT: 'claude' }).status, 0);
+  assert.equal(runHs(reviewer, ['order-start', 'reviewer', '1', rToken], { HS_AGENT: 'codex' }).status, 0);
+
+  assert.equal(runHs(work, ['init-builder', 'main', 'feat/plan-1-carryover'], { HS_AGENT: 'claude', HS_CLAIM: bToken }).status, 0);
+  const baseSha = git(work, 'rev-parse', 'origin/main');
+  fs.writeFileSync(path.join(work, 'src/server/content/item.mjs'), 'export const item = 2;\n');
+  const readyBody = writeTmp(root, 'ready-co.txt', '## Manifest\nUpdated item.\n');
+  assert.equal(runHs(work, ['push-ready', 'feat/plan-1-carryover', '1', 'Update item', readyBody], { HS_AGENT: 'claude', HS_CLAIM: bToken }).status, 0);
+  const readySha = git(work, 'rev-parse', 'HEAD');
+
+  assert.equal(runHs(reviewer, ['init-reviewer', 'main', 'feat/plan-1-carryover'], { HS_AGENT: 'codex', HS_CLAIM: rToken }).status, 0);
+  const reviewMsg = writeTmp(root, 'rev-co.txt', [
+    '[REVIEW:PASS] Looks good',
+    '',
+    `READY: ${readySha}`,
+    `BASE: ${baseSha}`,
+    'REVIEWER: codex',
+    'MERGE: squash',
+    'DEPLOY: NO',
+    '',
+    'Verified.',
+    '',
+  ].join('\n'));
+  assert.equal(runHs(reviewer, ['push-review', 'feat/plan-1-carryover', reviewMsg], { HS_AGENT: 'codex', HS_CLAIM: rToken }).status, 0);
+
+  // Advance origin/main on an unrelated ordinary file so review_carries_over executes.
+  git(work, 'checkout', 'main');
+  fs.writeFileSync(path.join(work, 'src/server/content/other.mjs'), 'export const other = 1;\n');
+  git(work, 'add', '.');
+  git(work, 'commit', '-m', 'disjoint main advance');
+  git(work, 'push', 'origin', 'main');
+  const mainNow = git(work, 'rev-parse', 'origin/main');
+
+  const mergeRes = runHs(work, ['merge-pr', 'main', 'feat/plan-1-carryover'], {
+    HS_AGENT: 'claude',
+    HS_CLAIM: bToken,
+    PATH: `${fakeBin}:${process.env.PATH}`,
+  });
+  // Expect guard_order_merge to ACCEPT carryover (prints REVIEW_CARRYOVER) before fake gh stops PR lookup/merge.
+  assert.match(mergeRes.stdout + mergeRes.stderr, new RegExp(`REVIEW_CARRYOVER: reusing the review of BASE ${baseSha} on main ${mainNow}`));
+});
+
 

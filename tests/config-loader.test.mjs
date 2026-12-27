@@ -354,3 +354,91 @@ test('CLI subcommands return expected stdout and exit codes (0, 1, 2)', () => {
   assert.equal(ndExtra.status, 0);
   assert.equal(ndExtra.stdout.trim(), 'src/app/pricing/page.tsx');
 });
+
+test('workflow.config.json auto-discovery, ambiguity guard, and protected floor', (t) => {
+  const dir = makeTempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const git = initTempGitRepo(dir);
+
+  const rootCfg = path.join(dir, 'workflow.config.json');
+  fs.writeFileSync(rootCfg, JSON.stringify({
+    schemaVersion: 1,
+    project: { name: 'root-cfg-app', timezone: 'UTC' },
+    features: { singleVendorR3Preauthorized: true },
+  }));
+  git('add', '.');
+  git('commit', '-m', 'add workflow.config.json');
+
+  const fromDisk = loadConfig({ cwd: dir, requireExists: true });
+  assert.equal(fromDisk.project.name, 'root-cfg-app');
+  assert.equal(fromDisk.features.singleVendorR3Preauthorized, true);
+  assert.equal(isProtectedPath(fromDisk, 'workflow.config.json'), true);
+
+  const fromRef = loadConfig({ cwd: dir, gitRef: 'HEAD', requireExists: true });
+  assert.equal(fromRef.project.name, 'root-cfg-app');
+
+  // Creating both candidate files fails closed unless --config / configPath is explicit.
+  const collabCfg = path.join(dir, CONFIG_DEFAULT_RELPATH);
+  fs.mkdirSync(path.dirname(collabCfg), { recursive: true });
+  fs.writeFileSync(collabCfg, JSON.stringify({
+    schemaVersion: 1,
+    project: { name: 'collab-cfg-app' },
+  }));
+  assert.throws(() => loadConfig({ cwd: dir }), /Ambiguous config/);
+  const explicit = loadConfig({ cwd: dir, configPath: CONFIG_DEFAULT_RELPATH });
+  assert.equal(explicit.project.name, 'collab-cfg-app');
+
+  git('add', '.');
+  git('commit', '-m', 'add duplicate config');
+  assert.throws(() => loadConfig({ cwd: dir, gitRef: 'HEAD' }), /Ambiguous config/);
+  assert.equal(loadConfig({ cwd: dir, gitRef: 'HEAD', configPath: 'workflow.config.json' }).project.name, 'root-cfg-app');
+});
+
+test('reserved M1-M3 sections validate strictly and export new shell-vars', () => {
+  const valid = mergeConfig({
+    schemaVersion: 1,
+    features: { singleVendorR3Preauthorized: false },
+    models: {
+      defaultTopology: 'same-vendor-cross-model',
+      profiles: {
+        fast: { vendor: 'vendor-a', model: 'model-fast', tier: 'STANDARD' },
+        deep: { vendor: 'vendor-b', model: 'model-deep', tier: 'ADVANCED' },
+      },
+    },
+    governance: {
+      policyVersion: '2',
+      rulesPath: 'docs/governance/rules.md',
+      replayIntervalOrders: 15,
+    },
+    state: {
+      backend: 'sqlite-wal',
+      sqlitePath: '.collab/state.db',
+    },
+    e2e: {
+      command: 'npm run test:e2e',
+      browser: 'chromium',
+      timeoutSeconds: 120,
+    },
+  });
+  assert.equal(valid.models.defaultTopology, 'same-vendor-cross-model');
+  assert.equal(valid.governance.policyVersion, '2');
+  assert.equal(valid.state.backend, 'sqlite-wal');
+  assert.equal(valid.e2e.timeoutSeconds, 120);
+
+  assert.equal(validateConfigObject({ schemaVersion: 1, models: { defaultTopology: 'invalid' } }).ok, false);
+  assert.equal(validateConfigObject({ schemaVersion: 1, models: { profiles: { bad: { vendor: 'a' } } } }).ok, false);
+  assert.equal(validateConfigObject({ schemaVersion: 1, governance: { replayIntervalOrders: 0 } }).ok, false);
+  assert.equal(validateConfigObject({ schemaVersion: 1, state: { backend: 'postgres' } }).ok, false);
+  assert.equal(validateConfigObject({ schemaVersion: 1, e2e: { timeoutSeconds: 5 } }).ok, false);
+  assert.equal(validateConfigObject({ schemaVersion: 1, features: { singleVendorR3Preauthorized: 'yes' } }).ok, false);
+
+  const sv = runCli(['--config', 'config/examples/node-ts.json', 'shell-vars']);
+  assert.equal(sv.status, 0);
+  const svMap = Object.fromEntries(sv.stdout.trim().split('\n').map((line) => {
+    const idx = line.indexOf('\t');
+    return [line.slice(0, idx), line.slice(idx + 1)];
+  }));
+  assert.equal(svMap.SINGLE_VENDOR_R3_PREAUTH, '0');
+  assert.equal(svMap.GOVERNANCE_RULES_PATH, 'ops/agent-skills/core/decision-agent/references/rules.md');
+});
+
