@@ -135,6 +135,23 @@ for (const objectFormat of ['sha1', 'sha256']) {
       createdAt: '2026-02-30T00:00:00Z',
     }), 'INVALID_FORMAT', 'Feb 30');
 
+    // Line breaks in summary rejected to prevent subject-to-body injection ([7-N9]).
+    expectContractError(() => contracts.validateHandshakeSignal({
+      ...valid.readySignal,
+      summary: 'Good\nREADY: fake',
+    }), 'INVALID_FORMAT', 'LF in summary');
+    expectContractError(() => contracts.formatSignalSubject({
+      ...valid.readySignal,
+      summary: 'Good\r\nREADY: fake',
+    }), 'INVALID_FORMAT', 'CRLF in formatSignalSubject');
+
+    // expiresAt before recordedAt rejected ([7-N11]).
+    expectContractError(() => contracts.validateVerificationEvidence({
+      ...valid.verificationPass,
+      recordedAt: '2026-12-27T19:00:00Z',
+      expiresAt: '2026-12-27T18:59:59Z',
+    }), 'INVALID_FORMAT', 'expiresAt before recordedAt');
+
     // Unprintable objects and missing options throw ContractValidationError, not TypeError ([7-N3]).
     const nullProto = Object.create(null);
     expectContractError(() => contracts.validateHandshakeSignal({ ...valid.readySignal, kind: nullProto }), 'INVALID_STATUS', 'null-proto');
@@ -197,6 +214,7 @@ for (const objectFormat of ['sha1', 'sha256']) {
       evidence: valid.verificationPass,
       expectedBaseCommit: oids.base,
       expectedCandidateCommit: oids.pass,
+      expectedRuntimeCommit: oids.runtime,
       now,
       ...overrides,
     });
@@ -204,18 +222,50 @@ for (const objectFormat of ['sha1', 'sha256']) {
     // Baseline eligible case succeeds.
     assert.deepEqual(call(), { authorized: true, reason: 'auto-after-pass-preconditions-met' });
 
-    // [7-F1] Strict order/signal/evidence bindings.
+    // [7-F8] Trusted runtime pin and isolated execution environment are mandatory.
+    assert.deepEqual(call({
+      evidence: { ...valid.verificationPass, runtimeCommit: oids.pass },
+    }), { authorized: false, reason: 'untrusted-runtime-commit' });
+    assert.deepEqual(call({
+      expectedRuntimeCommit: undefined,
+    }), { authorized: false, reason: 'missing-expected-runtime' });
+    assert.deepEqual(call({
+      expectedRuntimeCommit: null,
+    }), { authorized: false, reason: 'missing-expected-runtime' });
+    assert.deepEqual(call({
+      expectedRuntimeCommit: '',
+    }), { authorized: false, reason: 'missing-expected-runtime' });
+    assert.deepEqual(call({
+      expectedRuntimeCommit: 'not-an-oid',
+    }), { authorized: false, reason: 'invalid-expected-runtime' });
+    assert.deepEqual(call({
+      expectedRuntimeCommit: SAMPLE_OIDS[otherFmt].runtime,
+    }), { authorized: false, reason: 'object-format-mismatch' });
+    assert.deepEqual(call({
+      evidence: { ...valid.verificationPass, isolatedEnv: false },
+    }), { authorized: false, reason: 'unisolated-verification-env' });
+
+    // [7-F1] & [7-F11] Strict order/signal/evidence bindings, each condition isolated so mutations fail.
     assert.deepEqual(call({
       order: { ...valid.orderSnapshotAuto, reviewerAgent: null, reviewerStatus: 'OPEN', reviewerClaim: null },
       signal: { ...valid.passSignalSquash, reviewerAgent: 'nobody' },
     }), { authorized: false, reason: 'reviewer-not-started' });
 
     assert.deepEqual(call({
-      order: { ...valid.orderSnapshotAuto, reviewerStatus: 'PENDING', reviewerClaim: null },
+      order: { ...valid.orderSnapshotAuto, reviewerStatus: 'PENDING', reviewerClaim: oids.reviewerClaim },
+    }), { authorized: false, reason: 'reviewer-not-started' });
+    assert.deepEqual(call({
+      order: { ...valid.orderSnapshotAuto, reviewerStatus: 'STARTED', reviewerClaim: null },
     }), { authorized: false, reason: 'reviewer-not-started' });
 
     assert.deepEqual(call({
       order: { ...valid.orderSnapshotAuto, builderAgent: null, builderStatus: 'OPEN', builderClaim: null },
+    }), { authorized: false, reason: 'builder-not-started' });
+    assert.deepEqual(call({
+      order: { ...valid.orderSnapshotAuto, builderStatus: 'PENDING', builderClaim: oids.builderClaim },
+    }), { authorized: false, reason: 'builder-not-started' });
+    assert.deepEqual(call({
+      order: { ...valid.orderSnapshotAuto, builderStatus: 'STARTED', builderClaim: null },
     }), { authorized: false, reason: 'builder-not-started' });
 
     assert.deepEqual(call({
@@ -233,15 +283,29 @@ for (const objectFormat of ['sha1', 'sha256']) {
     assert.deepEqual(call({
       order: otherValid.orderSnapshotAuto,
     }), { authorized: false, reason: 'object-format-mismatch' });
+    // [7-N11] Signal/evidence format mismatch covered independently.
+    assert.deepEqual(call({
+      evidence: otherValid.verificationPass,
+    }), { authorized: false, reason: 'object-format-mismatch' });
+    assert.deepEqual(call({
+      signal: otherValid.passSignalSquash,
+    }), { authorized: false, reason: 'object-format-mismatch' });
 
-    // Policy and state guards.
+    // Policy, base, workflow/risk, dependency, and state guards ([7-N8]).
+    assert.deepEqual(call({ order: { ...valid.orderSnapshotAuto, base: 'develop' } }), { authorized: false, reason: 'non-main-base' });
     assert.deepEqual(call({ order: valid.orderSnapshotHeld }), { authorized: false, reason: 'owner-approval-required' });
     assert.deepEqual(call({ order: { ...valid.orderSnapshotAuto, workflow: 'SWARM' } }), { authorized: false, reason: 'swarm-requires-owner' });
     assert.deepEqual(call({ order: { ...valid.orderSnapshotAuto, risk: 'R3' } }), { authorized: false, reason: 'critical-or-r3-requires-owner' });
     assert.deepEqual(call({ order: { ...valid.orderSnapshotAuto, workflow: 'CRITICAL' } }), { authorized: false, reason: 'critical-or-r3-requires-owner' });
+    assert.deepEqual(call({ order: { ...valid.orderSnapshotAuto, workflow: 'CROSS', risk: 'R0' } }), { authorized: false, reason: 'invalid-workflow-risk' });
     assert.deepEqual(call({ order: { ...valid.orderSnapshotAuto, state: 'DONE' } }), { authorized: false, reason: 'order-state-done' });
+    assert.deepEqual(call({ order: { ...valid.orderSnapshotAuto, after: ['6'] } }), { authorized: false, reason: 'unfinished-dependency' });
+    assert.deepEqual(call({ order: { ...valid.orderSnapshotAuto, after: ['6'] }, completedOrderIds: ['5'] }), { authorized: false, reason: 'unfinished-dependency' });
+    assert.deepEqual(call({ order: { ...valid.orderSnapshotAuto, after: ['6'] }, completedOrderIds: new Set(['6']) }), { authorized: true, reason: 'auto-after-pass-preconditions-met' });
+    expectContractError(() => call({ completedOrderIds: '6' }), 'INVALID_TYPE', 'completedOrderIds type');
 
-    // Signal guards.
+    // Signal guards ([7-N8] commit-only PASS source).
+    assert.deepEqual(call({ signal: { ...valid.passSignalSquash, source: 'pr_comment' } }), { authorized: false, reason: 'non-commit-pass-signal' });
     assert.deepEqual(call({ signal: { ...valid.passSignalHold, branch: valid.orderSnapshotAuto.branch } }), { authorized: false, reason: 'review-merge-hold' });
     assert.deepEqual(call({ signal: { ...valid.passSignalSquash, deployDirective: 'YES' } }), { authorized: false, reason: 'deploy-not-disabled' });
     assert.deepEqual(call({ signal: { ...valid.passSignalSquash, baseSha: oids.other } }), { authorized: false, reason: 'stale-review-base' });
@@ -302,6 +366,20 @@ test('legacy adapters preserve real parseBranchSignal tags, bindings, and offset
     '2026-12-27T20:14:53Z',
   );
 
+  // Negative offset timestamp (-05:00) also normalizes cleanly to UTC ([7-N10]).
+  const passMinusFive = parseBranchSignal([
+    {
+      sha: oids.pass,
+      committedAt: '2026-12-27T15:14:53-05:00',
+      subject: '[REVIEW:PASS] Negative offset (#7)',
+      body: `READY: ${oids.ready}\nBASE: ${oids.base}\nREVIEWER: claude\nMERGE: squash\nDEPLOY: NO`,
+    },
+  ]);
+  assert.equal(
+    contracts.adaptLegacySignal(passMinusFive, { branch: 'feat/plan-7-contracts', commitSha: oids.pass }).createdAt,
+    '2026-12-27T20:14:53Z',
+  );
+
   // Truncated 7-char display sha without full commitSha fails closed.
   expectContractError(() => contracts.adaptLegacySignal(passPlusOne, {
     branch: 'feat/plan-7-contracts',
@@ -313,6 +391,12 @@ test('legacy adapters preserve real parseBranchSignal tags, bindings, and offset
     branch: 'feat/plan-7-contracts',
     commitSha: oids.pass,
   }), 'MISSING_FIELD', 'missing signal timestamp');
+
+  // Unknown legacy tag fails closed ([7-N11]).
+  expectContractError(() => contracts.adaptLegacySignal({ ...passPlusOne, tag: 'REVIEW:APPROVED' }, {
+    branch: 'feat/plan-7-contracts',
+    commitSha: oids.pass,
+  }), 'INVALID_STATUS', 'unknown legacy tag');
 
   // [7-F2] Duplicate/contradictory bindings (passBindingValid: false) fail closed.
   for (const [label, body] of [
@@ -364,6 +448,7 @@ test('legacy adapters preserve real parseBranchSignal tags, bindings, and offset
     evidence: { ...valid.verificationPass, candidateCommit: oids.other },
     expectedBaseCommit: oids.base,
     expectedCandidateCommit: oids.other,
+    expectedRuntimeCommit: oids.runtime,
     now: '2026-12-27T20:10:00Z',
   }), { authorized: false, reason: 'missing-independent-review-pass' });
 });
@@ -386,15 +471,24 @@ test('adaptLegacyOrderSnapshot handles real parseLedgerCommits() records across 
   const parsed = parseLedgerCommits(commits, headersById);
   const byId = Object.fromEntries(parsed.map((o) => [o.id, o]));
 
-  const openSnap = contracts.adaptLegacyOrderSnapshot({ ...headersById[1], ...byId['1'] }, {
+  // Bare parseLedgerCommits() record without options.writeScope fails closed ([7-F9]).
+  expectContractError(() => contracts.adaptLegacyOrderSnapshot(byId['1'], {
     ledgerTipSha: oids.ledger,
     capturedAt: '2026-12-27T19:00:00+01:00',
+  }), 'MISSING_FIELD', 'bare parseLedgerCommits without writeScope');
+
+  // Bare parseLedgerCommits() record with explicit options.writeScope succeeds.
+  const openSnap = contracts.adaptLegacyOrderSnapshot(byId['1'], {
+    ledgerTipSha: oids.ledger,
+    capturedAt: '2026-12-27T19:00:00+01:00',
+    writeScope: headersById[1].WRITE_SCOPE,
   });
   assert.equal(openSnap.state, 'NEW');
   assert.equal(openSnap.builderAgent, null);
   assert.equal(openSnap.builderStatus, 'OPEN');
   assert.equal(openSnap.reviewerAgent, null);
   assert.equal(openSnap.reviewerStatus, 'OPEN');
+  assert.deepEqual(openSnap.writeScope, ['docs/a.md']);
   assert.equal(openSnap.capturedAt, '2026-12-27T18:00:00Z');
 
   const claimedSnap = contracts.adaptLegacyOrderSnapshot({ ...headersById[2], ...byId['2'] }, {
@@ -415,17 +509,65 @@ test('adaptLegacyOrderSnapshot handles real parseLedgerCommits() records across 
   assert.equal(doneSnap.state, 'DONE');
   assert.equal(doneSnap.workflow, 'SWARM');
 
-  // Missing state or capturedAt fails closed instead of defaulting ([7-F3], [7-F4]).
-  expectContractError(() => contracts.adaptLegacyOrderSnapshot(headersById[1], {
+  // Missing safety fields or capturedAt fail closed instead of guessing defaults ([7-F3], [7-F4], [7-F9]).
+  const completeLegacy = { ...headersById[1], ...byId['1'] };
+  for (const field of ['state', 'base', 'priority', 'risk', 'workflow', 'mergePolicy', 'writeScope']) {
+    const upper = field === 'mergePolicy' ? 'MERGE_POLICY' : field === 'writeScope' ? 'WRITE_SCOPE' : field.toUpperCase();
+    const copy = { ...completeLegacy };
+    delete copy[field];
+    delete copy[upper];
+    expectContractError(() => contracts.adaptLegacyOrderSnapshot(copy, {
+      ledgerTipSha: oids.ledger,
+      capturedAt: '2026-12-27T18:00:00Z',
+    }), 'MISSING_FIELD', `missing ${field}`);
+  }
+  // Placeholder '-' emitted by parseLedgerCommits() for missing RISK/PRIORITY also fails with MISSING_FIELD.
+  expectContractError(() => contracts.adaptLegacyOrderSnapshot({ ...completeLegacy, risk: '-', RISK: undefined }, {
     ledgerTipSha: oids.ledger,
     capturedAt: '2026-12-27T18:00:00Z',
-  }), 'MISSING_FIELD', 'missing state');
-  expectContractError(() => contracts.adaptLegacyOrderSnapshot({ ...headersById[1], ...byId['1'] }, {
+  }), 'MISSING_FIELD', 'placeholder risk -');
+  expectContractError(() => contracts.adaptLegacyOrderSnapshot({ ...completeLegacy, priority: '-', PRIORITY: undefined }, {
+    ledgerTipSha: oids.ledger,
+    capturedAt: '2026-12-27T18:00:00Z',
+  }), 'MISSING_FIELD', 'placeholder priority -');
+  // Blank/invalid writeScope rejected.
+  expectContractError(() => contracts.adaptLegacyOrderSnapshot({ ...byId['1'], WRITE_SCOPE: ' , ' }, {
+    ledgerTipSha: oids.ledger,
+    capturedAt: '2026-12-27T18:00:00Z',
+  }), 'MISSING_FIELD', 'blank writeScope');
+  expectContractError(() => contracts.adaptLegacyOrderSnapshot(byId['1'], {
+    ledgerTipSha: oids.ledger,
+    capturedAt: '2026-12-27T18:00:00Z',
+    writeScope: 123,
+  }), 'INVALID_TYPE', 'non-string writeScope');
+  // Raw AUTO_AFTER_PASS header missing RISK and WORKFLOW must never default to R2 / CROSS ([7-F9]).
+  const rawAutoNoRiskWorkflow = {
+    ID: '12',
+    TITLE: 'Auto order',
+    BASE: 'main',
+    BRANCH: 'feat/plan-12-auto',
+    PRIORITY: 'P2',
+    MERGE_POLICY: 'AUTO_AFTER_PASS',
+    WRITE_SCOPE: 'docs/guide.md',
+    state: 'CLAIMED',
+    builder: 'antigravity',
+    builderStatus: 'STARTED',
+    builderClaim: oids.builderClaim,
+    reviewer: 'claude',
+    reviewerStatus: 'STARTED',
+    reviewerClaim: oids.reviewerClaim,
+  };
+  expectContractError(() => contracts.adaptLegacyOrderSnapshot(rawAutoNoRiskWorkflow, {
+    ledgerTipSha: oids.ledger,
+    capturedAt: '2026-12-27T18:00:00Z',
+  }), 'MISSING_FIELD', 'missing RISK and WORKFLOW on AUTO_AFTER_PASS');
+
+  expectContractError(() => contracts.adaptLegacyOrderSnapshot(completeLegacy, {
     ledgerTipSha: oids.ledger,
   }), 'MISSING_FIELD', 'missing capturedAt');
 });
 
-test('adaptLegacyVerificationResult accepts real runPinnedGate() results and rejects contradictions ([7-F6])', (t) => {
+test('adaptLegacyVerificationResult accepts real runPinnedGate() results and rejects contradictions ([7-F6], [7-F10])', (t) => {
   const tmpBase = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'aiwf-contracts-gate-')));
   t.after(() => fs.rmSync(tmpBase, { recursive: true, force: true }));
 
@@ -464,11 +606,27 @@ test('adaptLegacyVerificationResult accepts real runPinnedGate() results and rej
   assert.equal(failEv.status, 'fail');
   assert.equal(failEv.exitCode, 3);
 
-  // Contradictions and missing isolation fail closed ([7-F6]).
+  // Contradictions and missing isolation fail closed ([7-F6], [7-F10], [7-N11]).
   expectContractError(() => contracts.adaptLegacyVerificationResult(
     { ...passRes, status: 'fail', exitCode: 0 },
     { recordedAt: '2026-12-27T18:00:00Z', isolatedEnv: true },
   ), 'INVALID_FORMAT', 'non-integer status');
+  expectContractError(() => contracts.adaptLegacyVerificationResult(
+    { ...passRes, status: 0, exitCode: 1 },
+    { recordedAt: '2026-12-27T18:00:00Z', isolatedEnv: true },
+  ), 'INVALID_STATUS', 'status=0 exitCode=1');
+  expectContractError(() => contracts.adaptLegacyVerificationResult(
+    { ...passRes, ok: true, status: 0, exitCode: 7 },
+    { recordedAt: '2026-12-27T18:00:00Z', isolatedEnv: true },
+  ), 'INVALID_STATUS', 'ok=true status=0 exitCode=7');
+  expectContractError(() => contracts.adaptLegacyVerificationResult(
+    { ...passRes, status: 0, exitCode: 'bad' },
+    { recordedAt: '2026-12-27T18:00:00Z', isolatedEnv: true },
+  ), 'INVALID_FORMAT', 'status=0 exitCode=bad');
+  expectContractError(() => contracts.adaptLegacyVerificationResult(
+    { ...passRes, ok: true, status: 1 },
+    { recordedAt: '2026-12-27T18:00:00Z', isolatedEnv: true },
+  ), 'INVALID_STATUS', 'ok=true status=1');
   expectContractError(() => contracts.adaptLegacyVerificationResult(
     { ...passRes, ok: false, status: 0 },
     { recordedAt: '2026-12-27T18:00:00Z', isolatedEnv: true },
@@ -477,6 +635,10 @@ test('adaptLegacyVerificationResult accepts real runPinnedGate() results and rej
     { ...passRes, resultStatus: 'fail', status: 0 },
     { recordedAt: '2026-12-27T18:00:00Z', isolatedEnv: true },
   ), 'INVALID_STATUS', 'resultStatus=fail status=0');
+  expectContractError(() => contracts.adaptLegacyVerificationResult(
+    { ...passRes, resultStatus: 'pass', status: 1, exitCode: 1 },
+    { recordedAt: '2026-12-27T18:00:00Z', isolatedEnv: true },
+  ), 'INVALID_STATUS', 'resultStatus=pass exitCode=1');
   expectContractError(() => contracts.adaptLegacyVerificationResult(
     passRes,
     { recordedAt: '2026-12-27T18:00:00Z' },

@@ -40,7 +40,7 @@ export const OBJECT_FORMATS = Object.freeze(['sha1', 'sha256']);
 const SHA256_OID_RE = /^[0-9a-f]{64}$/;
 const SHA1_OID_RE = /^[0-9a-f]{40}$/;
 const SEMVER_RE = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
-const ISO_TS_RE = /^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]{1,3}))?(Z|([+-])([0-9]{2}):([0-9]{2}))$/;
+const ISO_TS_RE = /^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]{1,3}))?(Z|[+-]([0-9]{2}):([0-9]{2}))$/;
 const ORDER_ID_RE = /^[1-9][0-9]*[a-z]?$/;
 const ACTOR_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
@@ -150,9 +150,8 @@ function normalizeIsoUtc(value, field, { allowOffset = false } = {}) {
   const minute = Number(m[5]);
   const second = Number(m[6]);
   const tz = m[8];
-  const offSign = m[9];
-  const offHour = m[10] !== undefined ? Number(m[10]) : 0;
-  const offMin = m[11] !== undefined ? Number(m[11]) : 0;
+  const offHour = m[9] !== undefined ? Number(m[9]) : 0;
+  const offMin = m[10] !== undefined ? Number(m[10]) : 0;
 
   if (!allowOffset && tz !== 'Z') {
     fail('INVALID_FORMAT', `${field} must use UTC Z suffix (got ${safeDisplay(value)})`, field);
@@ -176,8 +175,6 @@ function normalizeIsoUtc(value, field, { allowOffset = false } = {}) {
   if (Number.isNaN(parsedMs)) {
     fail('INVALID_FORMAT', `${field} could not be parsed as a valid timestamp`, field);
   }
-  const offsetSign = offSign === '-' ? '-' : '+';
-  void offsetSign;
   return new Date(parsedMs).toISOString().replace(/\.000Z$/, 'Z');
 }
 
@@ -306,6 +303,9 @@ export function validateHandshakeSignal(signal) {
     fail('INVALID_FORMAT', `branch "${branch}" must use an allowed topic prefix`, 'branch');
   }
   const summary = requireNonEmptyString(signal.summary, 'summary');
+  if (/[\r\n]/.test(summary)) {
+    fail('INVALID_FORMAT', 'summary must be a single line without CR or LF characters', 'summary');
+  }
   const source = requireEnum(signal.source ?? 'commit', ['commit', 'pr_comment'], 'source');
   const createdAt = requireIsoUtc(signal.createdAt, 'createdAt');
 
@@ -496,10 +496,13 @@ export function assertEvidenceNotStale(evidence, context = {}) {
  * Evaluate whether an OrderSnapshot, HandshakeSignal, and VerificationEvidence satisfy
  * automated merge preconditions.
  *
- * IMPORTANT: `{ authorized: true }` is a necessary precondition only and NEVER replaces
- * the trusted `core/handshake.sh merge-pr` gate. A self-reported test PASS alone can
- * NEVER authorize a merge.
- * @param {{ order: Record<string, any>; signal: Record<string, any>; evidence: Record<string, any>; expectedBaseCommit: string; expectedCandidateCommit: string; now?: string }} [input]
+ * IMPORTANT:
+ * - `{ authorized: true }` is a necessary precondition only and NEVER replaces
+ *   the trusted `core/handshake.sh merge-pr` gate. A self-reported test PASS alone can
+ *   NEVER authorize a merge.
+ * - Callers MUST obtain `expectedRuntimeCommit` from the owner-approved `SELF_HOST_PIN`,
+ *   NEVER from `evidence.runtimeCommit`.
+ * @param {{ order: Record<string, any>; signal: Record<string, any>; evidence: Record<string, any>; expectedBaseCommit: string; expectedCandidateCommit: string; expectedRuntimeCommit: string; completedOrderIds?: Iterable<string>; now?: string }} [input]
  * @returns {{ authorized: boolean; reason: string }}
  */
 export function canAuthorizeMerge(input = {}) {
@@ -510,6 +513,8 @@ export function canAuthorizeMerge(input = {}) {
     evidence,
     expectedBaseCommit,
     expectedCandidateCommit,
+    expectedRuntimeCommit,
+    completedOrderIds,
     now = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
   } = input;
 
@@ -518,11 +523,18 @@ export function canAuthorizeMerge(input = {}) {
   const validEvidence = validateVerificationEvidence(evidence);
   const nowIso = requireIsoUtc(now, 'now');
 
+  if (completedOrderIds !== undefined && !Array.isArray(completedOrderIds) && !(completedOrderIds instanceof Set)) {
+    fail('INVALID_TYPE', 'completedOrderIds must be an array or Set of order IDs', 'completedOrderIds');
+  }
+
   if (
     validOrder.objectFormat !== validSignal.objectFormat
     || validSignal.objectFormat !== validEvidence.objectFormat
   ) {
     return { authorized: false, reason: 'object-format-mismatch' };
+  }
+  if (validOrder.base !== 'main') {
+    return { authorized: false, reason: 'non-main-base' };
   }
   if (validOrder.mergePolicy !== 'AUTO_AFTER_PASS') {
     return { authorized: false, reason: 'owner-approval-required' };
@@ -533,8 +545,17 @@ export function canAuthorizeMerge(input = {}) {
   if (validOrder.risk === 'R3' || validOrder.workflow === 'CRITICAL') {
     return { authorized: false, reason: 'critical-or-r3-requires-owner' };
   }
+  if (validOrder.workflow === 'CROSS' && validOrder.risk !== 'R1' && validOrder.risk !== 'R2') {
+    return { authorized: false, reason: 'invalid-workflow-risk' };
+  }
   if (validOrder.state !== 'CLAIMED') {
     return { authorized: false, reason: `order-state-${validOrder.state.toLowerCase()}` };
+  }
+  if (validOrder.after.length > 0) {
+    const completed = completedOrderIds === undefined ? null : new Set(completedOrderIds);
+    if (!completed || validOrder.after.some((dep) => !completed.has(dep))) {
+      return { authorized: false, reason: 'unfinished-dependency' };
+    }
   }
   if (!validOrder.builderAgent || validOrder.builderStatus !== 'STARTED' || !validOrder.builderClaim) {
     return { authorized: false, reason: 'builder-not-started' };
@@ -547,6 +568,9 @@ export function canAuthorizeMerge(input = {}) {
   }
   if (validSignal.kind !== 'PASS') {
     return { authorized: false, reason: 'missing-independent-review-pass' };
+  }
+  if (validSignal.source !== 'commit') {
+    return { authorized: false, reason: 'non-commit-pass-signal' };
   }
   if (validSignal.mergeDirective !== 'squash') {
     return { authorized: false, reason: 'review-merge-hold' };
@@ -565,6 +589,21 @@ export function canAuthorizeMerge(input = {}) {
   }
   if (validSignal.commitSha !== expectedCandidateCommit && validSignal.readySha !== expectedCandidateCommit) {
     return { authorized: false, reason: 'stale-review-head' };
+  }
+  if (expectedRuntimeCommit === undefined || expectedRuntimeCommit === null || expectedRuntimeCommit === '') {
+    return { authorized: false, reason: 'missing-expected-runtime' };
+  }
+  if (!isCommitOid(expectedRuntimeCommit)) {
+    return { authorized: false, reason: 'invalid-expected-runtime' };
+  }
+  if (detectObjectFormat(expectedRuntimeCommit) !== validEvidence.objectFormat) {
+    return { authorized: false, reason: 'object-format-mismatch' };
+  }
+  if (validEvidence.runtimeCommit !== expectedRuntimeCommit) {
+    return { authorized: false, reason: 'untrusted-runtime-commit' };
+  }
+  if (validEvidence.isolatedEnv !== true) {
+    return { authorized: false, reason: 'unisolated-verification-env' };
   }
   if (validEvidence.status !== 'pass' || validEvidence.exitCode !== 0) {
     return { authorized: false, reason: `verification-${validEvidence.status}` };
@@ -666,20 +705,65 @@ function normalizeLegacyRole(rawAgent, rawStatus) {
 }
 
 /**
- * Adapt a legacy order record (e.g., parseLedgerCommits() output) into a validated v1 OrderSnapshot.
+ * Adapt a legacy order record (e.g., `parseLedgerCommits()` output) into a validated v1 OrderSnapshot.
  * - Maps unclaimed `'OPEN'` roles to `null` with status `'OPEN'` ([7-F3]).
- * - Requires explicit `state` and `capturedAt` (no silent `'NEW'` or `'2026-01-01'` defaults).
+ * - Requires explicit `state`, `base`, `priority`, `risk`, `workflow`, `mergePolicy`, `writeScope`
+ *   (from the record or `options.writeScope`), and `capturedAt` — never guesses safety defaults ([7-F3], [7-F4], [7-F9]).
+ * - Note: `parseLedgerCommits()` does not emit `writeScope`; callers adapting a bare producer record
+ *   must pass `options.writeScope`.
  * @param {Record<string, any>} legacy
- * @param {{ ledgerTipSha: string; capturedAt: string }} [options]
+ * @param {{ ledgerTipSha: string; capturedAt: string; writeScope?: string | string[] }} [options]
  */
 export function adaptLegacyOrderSnapshot(legacy, options = {}) {
   requireObject(legacy, 'legacyOrder');
   requireObject(options, 'options');
-  const { ledgerTipSha, capturedAt } = options;
+  const { ledgerTipSha, capturedAt, writeScope: optWriteScope } = options;
 
-  if (legacy.state === undefined || legacy.state === null || legacy.state === '') {
-    fail('MISSING_FIELD', 'state is required when adapting a legacy order snapshot', 'state');
+  const requireLegacyField = (value, field, { rejectDash = false } = {}) => {
+    if (value === undefined || value === null || (typeof value === 'string' && value.trim() === '')) {
+      fail('MISSING_FIELD', `${field} is required when adapting a legacy order snapshot`, field);
+    }
+    if (rejectDash && value === '-') {
+      fail('MISSING_FIELD', `${field} is required when adapting a legacy order snapshot (got placeholder "-")`, field);
+    }
+    return value;
+  };
+
+  const state = requireLegacyField(legacy.state, 'state');
+  const base = requireLegacyField(legacy.base ?? legacy.BASE, 'base');
+  const priority = requireLegacyField(legacy.priority ?? legacy.PRIORITY, 'priority', { rejectDash: true });
+  const risk = requireLegacyField(legacy.risk ?? legacy.RISK, 'risk', { rejectDash: true });
+  const workflow = requireLegacyField(legacy.workflow ?? legacy.WORKFLOW, 'workflow', { rejectDash: true });
+  const mergePolicy = requireLegacyField(legacy.mergePolicy ?? legacy.MERGE_POLICY, 'mergePolicy', { rejectDash: true });
+
+  const hasWriteScopeValue = (v) => v !== undefined && v !== null && !(typeof v === 'string' && v.trim() === '');
+  const rawWriteScope = hasWriteScopeValue(legacy.writeScope)
+    ? legacy.writeScope
+    : hasWriteScopeValue(legacy.WRITE_SCOPE)
+      ? legacy.WRITE_SCOPE
+      : optWriteScope;
+  if (!hasWriteScopeValue(rawWriteScope)) {
+    fail(
+      'MISSING_FIELD',
+      'writeScope is required when adapting a legacy order snapshot (pass via record or options.writeScope)',
+      'writeScope',
+    );
   }
+  let writeScope;
+  if (Array.isArray(rawWriteScope)) {
+    writeScope = rawWriteScope.map((v) => String(v).trim()).filter(Boolean);
+    if (writeScope.length === 0) {
+      fail('MISSING_FIELD', 'writeScope must contain at least one path pattern', 'writeScope');
+    }
+  } else if (typeof rawWriteScope === 'string') {
+    writeScope = rawWriteScope.split(',').map((v) => v.trim()).filter(Boolean);
+    if (writeScope.length === 0) {
+      fail('MISSING_FIELD', 'writeScope must not be blank when adapting a legacy order snapshot', 'writeScope');
+    }
+  } else {
+    fail('INVALID_TYPE', 'writeScope must be an array or comma-separated string', 'writeScope');
+  }
+
   const normalizedCapturedAt = normalizeIsoUtc(capturedAt, 'capturedAt', { allowOffset: true });
 
   const parseCsv = (val) => {
@@ -697,13 +781,13 @@ export function adaptLegacyOrderSnapshot(legacy, options = {}) {
     ledgerTipSha,
     id: String(legacy.id ?? legacy.ID ?? '').trim().replace(/^#/, ''),
     title: legacy.title ?? legacy.TITLE,
-    base: legacy.base ?? legacy.BASE ?? 'main',
+    base,
     branch: legacy.branch ?? legacy.BRANCH,
-    state: legacy.state,
-    priority: legacy.priority ?? legacy.PRIORITY ?? 'P2',
-    risk: legacy.risk ?? legacy.RISK ?? 'R2',
-    workflow: legacy.workflow ?? legacy.WORKFLOW ?? 'CROSS',
-    mergePolicy: legacy.mergePolicy ?? legacy.MERGE_POLICY ?? 'HUMAN_APPROVAL',
+    state,
+    priority,
+    risk,
+    workflow,
+    mergePolicy,
     builderAgent: builder.agent,
     builderStatus: builder.status,
     builderClaim: legacy.builderClaim ?? legacy.BUILDER_CLAIM ?? null,
@@ -711,7 +795,7 @@ export function adaptLegacyOrderSnapshot(legacy, options = {}) {
     reviewerStatus: reviewer.status,
     reviewerClaim: legacy.reviewerClaim ?? legacy.REVIEWER_CLAIM ?? null,
     after: parseCsv(legacy.after ?? legacy.AFTER),
-    writeScope: parseCsv(legacy.writeScope ?? legacy.WRITE_SCOPE),
+    writeScope,
     capturedAt: normalizedCapturedAt,
   });
 }
@@ -719,7 +803,8 @@ export function adaptLegacyOrderSnapshot(legacy, options = {}) {
 /**
  * Adapt a legacy `scripts/self-host.mjs` `runPinnedGate()` result object into a validated v1
  * VerificationEvidence.
- * - Rejects non-integer `status` and contradictory `ok` / `resultStatus` / `exitCode` values ([7-F6]).
+ * - Validates both `status` and `exitCode` when both are present and rejects mismatches ([7-F10]).
+ * - Rejects non-integer `status`/`exitCode` and contradictory `ok` / `resultStatus` / `exitCode` values ([7-F6]).
  * - Requires explicit boolean `isolatedEnv` (via `raw.isolatedEnv` or `options.isolatedEnv`).
  * - Requires explicit `recordedAt` timestamp (no silent `'2026-01-01'` default).
  * - Always forces `verdict: 'tests-only'` and `authorizesMerge: false`.
@@ -731,20 +816,22 @@ export function adaptLegacyVerificationResult(raw, options = {}) {
   requireObject(options, 'options');
   const { recordedAt, expiresAt = null, isolatedEnv } = options;
 
-  let exitCode;
-  if ('status' in raw && raw.status !== undefined && raw.status !== null) {
-    if (!Number.isInteger(raw.status) || raw.status < 0 || raw.status > 255) {
-      fail('INVALID_FORMAT', `status must be an integer exit code between 0 and 255 (got ${safeDisplay(raw.status)})`, 'status');
-    }
-    exitCode = raw.status;
-  } else if ('exitCode' in raw && raw.exitCode !== undefined && raw.exitCode !== null) {
-    if (!Number.isInteger(raw.exitCode) || raw.exitCode < 0 || raw.exitCode > 255) {
-      fail('INVALID_FORMAT', `exitCode must be an integer between 0 and 255 (got ${safeDisplay(raw.exitCode)})`, 'exitCode');
-    }
-    exitCode = raw.exitCode;
-  } else {
+  const hasStatus = 'status' in raw && raw.status !== undefined && raw.status !== null;
+  const hasExitCode = 'exitCode' in raw && raw.exitCode !== undefined && raw.exitCode !== null;
+
+  if (!hasStatus && !hasExitCode) {
     fail('MISSING_FIELD', 'status or exitCode is required', 'exitCode');
   }
+  if (hasStatus && (!Number.isInteger(raw.status) || raw.status < 0 || raw.status > 255)) {
+    fail('INVALID_FORMAT', `status must be an integer exit code between 0 and 255 (got ${safeDisplay(raw.status)})`, 'status');
+  }
+  if (hasExitCode && (!Number.isInteger(raw.exitCode) || raw.exitCode < 0 || raw.exitCode > 255)) {
+    fail('INVALID_FORMAT', `exitCode must be an integer between 0 and 255 (got ${safeDisplay(raw.exitCode)})`, 'exitCode');
+  }
+  if (hasStatus && hasExitCode && raw.status !== raw.exitCode) {
+    fail('INVALID_STATUS', `Contradictory status=${raw.status} and exitCode=${raw.exitCode}`, 'exitCode');
+  }
+  const exitCode = hasStatus ? raw.status : raw.exitCode;
 
   if (raw.ok !== undefined && raw.ok !== null) {
     if (typeof raw.ok !== 'boolean') {
@@ -761,6 +848,9 @@ export function adaptLegacyVerificationResult(raw, options = {}) {
   const derivedStatus = raw.resultStatus ?? (exitCode === 0 ? 'pass' : 'fail');
   if (derivedStatus === 'fail' && exitCode === 0) {
     fail('INVALID_STATUS', 'Contradictory resultStatus="fail" with exitCode 0', 'status');
+  }
+  if (derivedStatus === 'pass' && exitCode !== 0) {
+    fail('INVALID_STATUS', `Contradictory resultStatus="pass" with nonzero exitCode ${exitCode}`, 'status');
   }
 
   const resolvedIsolated = raw.isolatedEnv !== undefined ? raw.isolatedEnv : isolatedEnv;

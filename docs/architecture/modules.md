@@ -54,7 +54,7 @@ All validators in `packages/contracts` **fail closed** by throwing `ContractVali
 | `INVALID_TYPE` | Field has an unexpected JS type (e.g., non-object, non-array, non-boolean) |
 | `INVALID_OID` | Commit/claim OID is not lowercase 64-hex (SHA-256) or 40-hex (SHA-1) |
 | `INVALID_FORMAT` | Malformed semver, impossible calendar date or non-UTC ISO timestamp, order ID, branch prefix, actor, or exit code |
-| `INVALID_STATUS` | Enum/status outside allowed v1 values, unsupported legacy tag, or contradictory `ok`/`status`/`exitCode` |
+| `INVALID_STATUS` | Enum/status outside allowed v1 values, unsupported legacy tag, or contradictory `ok`/`resultStatus`/`status`/`exitCode` |
 | `INVALID_BINDING` | Mixed SHA-1/SHA-256 OIDs in one record, same-actor non-`SWARM` builder/reviewer pair, or `passBindingValid !== true` |
 | `STALE_EVIDENCE` | Evidence `baseCommit`, `candidateCommit`, or `expiresAt` no longer matches target |
 | `SELF_REPORTED_PASS` | Verification evidence attempts to set `authorizesMerge: true` |
@@ -63,17 +63,24 @@ All validators in `packages/contracts` **fail closed** by throwing `ContractVali
 
 `VerificationEvidence` always carries `verdict: 'tests-only'` and `authorizesMerge: false`. A self-reported test `PASS` alone **never** authorizes a merge.
 
-> **Important**: `canAuthorizeMerge()` returning `{ authorized: true }` is a **necessary precondition only** and **never** replaces the trusted `core/handshake.sh merge-pr` gate.
+> **Important**:
+> - `canAuthorizeMerge()` returning `{ authorized: true }` is a **necessary precondition only** and **never** replaces the trusted `core/handshake.sh merge-pr` gate.
+> - Callers **must** supply `expectedRuntimeCommit` from the owner-approved `SELF_HOST_PIN`, **never** from `evidence.runtimeCommit`.
 
 `canAuthorizeMerge()` requires all of:
 
-1. Identical `objectFormat` across `order`, `signal`, and `evidence`
-2. `order.mergePolicy === 'AUTO_AFTER_PASS'` and `order.workflow !== 'SWARM'` and neither `R3` nor `CRITICAL`
-3. `order.state === 'CLAIMED'`, with both builder and reviewer `STARTED` and carrying non-null claims
-4. `signal.branch === order.branch`
+1. Identical `objectFormat` across `order`, `signal`, `evidence`, and `expectedRuntimeCommit`
+2. `order.base === 'main'`, `order.mergePolicy === 'AUTO_AFTER_PASS'`, `order.workflow !== 'SWARM'`, neither `R3` nor `CRITICAL`, and `CROSS` restricted to `R1`/`R2`
+3. `order.state === 'CLAIMED'`, any non-empty `order.after` dependencies present in caller-supplied `completedOrderIds` (derived from the Git ledger), and both builder and reviewer `STARTED` with non-null claims
+4. `signal.branch === order.branch` and `signal.source === 'commit'` (PR comments cannot authorize merges)
 5. Independent reviewer `PASS` signal (`signal.reviewerAgent === order.reviewerAgent && signal.reviewerAgent !== order.builderAgent`) with `mergeDirective === 'squash'` and `deployDirective === 'NO'`
 6. Matching `baseSha` and `readySha`/`commitSha`
-7. Fresh `pass` verification evidence (`exitCode === 0`, non-null `expiresAt`, `recordedAt <= now`) passing `assertEvidenceNotStale()`
+7. Trusted, isolated, fresh `pass` verification evidence: `evidence.runtimeCommit === expectedRuntimeCommit` (from `SELF_HOST_PIN`), `evidence.isolatedEnv === true`, `exitCode === 0`, non-null `expiresAt`, `recordedAt <= now`, and passing `assertEvidenceNotStale()`
+
+**Known limits of `canAuthorizeMerge()` (enforced only by `core/handshake.sh merge-pr`):**
+
+- This pure module has no access to `workflow.config.json`, so it cannot inspect `paths.forcedR3` or `paths.trustRoot`. An `AUTO_AFTER_PASS` order declared `R2` with a forced-R3 path (such as `package.json`) in `writeScope` can pass this guard while `core/handshake.sh merge-pr` blocks it.
+- `OrderSnapshot` v1 does not carry pending `DECISION_NEEDED`, order-level `DEPLOY`, `MERGE_CLASS`, `REVERSIBLE`, `DECISION_BASIS`, `BUILDER_MODEL`/`REVIEWER_MODEL`, or a custom default branch (`HS_DEFAULT_BRANCH`). Those checks remain strictly enforced by `core/handshake.sh merge-pr`.
 
 ## Compatibility & Versioning Rules
 
@@ -86,10 +93,10 @@ All validators in `packages/contracts` **fail closed** by throwing `ContractVali
 
 | Existing Format | Adapter | Output Contract |
 |---|---|---|
-| `core/order-dashboard.mjs` `parseBranchSignal()` output (display `sha` is 7 chars; `committedAt` may carry timezone offset) | `adaptLegacySignal(legacy, { branch, commitSha, createdAt })` | `ai-workflow.handshake-signal` v1 (full `commitSha` required; offset timestamps converted to UTC; missing timestamp throws `MISSING_FIELD`; `PASS` requires `passBindingValid === true`; preserves `BUILD:MINOR_FIX` and `SYNC:(PROPOSE|DECIDE|TALK)`) |
-| `core/order-dashboard.mjs` `parseLedgerCommits()` order record | `adaptLegacyOrderSnapshot(legacy, { ledgerTipSha, capturedAt })` | `ai-workflow.order-snapshot` v1 (maps `'OPEN'` roles to `null`/`'OPEN'`; requires explicit `state` and `capturedAt`; supports `CROSS`, `SWARM`, `CRITICAL`) |
-| `scripts/self-host.mjs` `runPinnedGate()` result object | `adaptLegacyVerificationResult(raw, { recordedAt, expiresAt, isolatedEnv })` | `ai-workflow.verification-evidence` v1 (rejects non-integer `status` and `ok`/`status` contradictions; requires explicit boolean `isolatedEnv` and `recordedAt`; always `verdict: 'tests-only'`, `authorizesMerge: false`) |
-| `ai-workflow.handshake-signal` v1 | `formatSignalSubject(signal)` | Canonical commit subject (`[BUILD:READY:N] ...`, `[BUILD:MINOR_FIX] ...`, `[SYNC:PROPOSE\|DECIDE\|TALK:BUILDER\|REVIEWER] ...`, `[REVIEW:PASS] ...`, etc.) |
+| `core/order-dashboard.mjs` `parseBranchSignal()` output (display `sha` is 7 chars; `committedAt` may carry timezone offset) | `adaptLegacySignal(legacy, { branch, commitSha, createdAt })` | `ai-workflow.handshake-signal` v1 (full `commitSha` required; offset timestamps converted to UTC; missing timestamp throws `MISSING_FIELD`; `PASS` requires `passBindingValid === true`; single-line `summary` with no CR/LF; preserves `BUILD:MINOR_FIX` and `SYNC:(PROPOSE\|DECIDE\|TALK)`) |
+| `core/order-dashboard.mjs` `parseLedgerCommits()` order record (does **not** emit `writeScope`) | `adaptLegacyOrderSnapshot(legacy, { ledgerTipSha, capturedAt, writeScope })` | `ai-workflow.order-snapshot` v1 (maps `'OPEN'` roles to `null`/`'OPEN'`; requires explicit `state`, `base`, `priority`, `risk`, `workflow`, `mergePolicy`, `writeScope` via record or `options.writeScope`, and `capturedAt` with no silent defaults; supports `CROSS`, `SWARM`, `CRITICAL`) |
+| `scripts/self-host.mjs` `runPinnedGate()` result object | `adaptLegacyVerificationResult(raw, { recordedAt, expiresAt, isolatedEnv })` | `ai-workflow.verification-evidence` v1 (rejects non-integer `status`/`exitCode`, `status`/`exitCode` mismatches, and `ok`/`resultStatus` contradictions; requires explicit boolean `isolatedEnv` and `recordedAt`; always `verdict: 'tests-only'`, `authorizesMerge: false`) |
+| `ai-workflow.handshake-signal` v1 | `formatSignalSubject(signal)` | Single-line canonical commit subject (`[BUILD:READY:N] ...`, `[BUILD:MINOR_FIX] ...`, `[SYNC:PROPOSE\|DECIDE\|TALK:BUILDER\|REVIEWER] ...`, `[REVIEW:PASS] ...`, etc.; CR/LF rejected) |
 
 Note: Raw `verify-local-merge` stdout text is not an accepted input to `adaptLegacyVerificationResult()` (Order #9 will define structured verification output emission).
 
