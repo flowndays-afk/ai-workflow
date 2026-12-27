@@ -3831,7 +3831,7 @@ run_local_ci_verify() {
       exit 1
     fi
     # Write safe wrapper without interpolating arbitrary command text into sh source.
-    printf '#!/bin/sh\nset -eu\numask 077\nunset HS_AGENT HS_ROLE HS_CLAIM HS_CI_MODE HS_CHECK_KIND HS_PHASE WORK_ORDER_BRANCH PLAN_ID_BRANCH\nexec sh -c "${HS_LOCAL_GATE_CMD:?}"\n' >"$VERIFY_SCRIPT"
+    printf '#!/bin/sh\nset -eu\numask 077\nunset HS_AGENT HS_ROLE HS_CLAIM HS_CI_MODE HS_CHECK_KIND HS_PHASE HS_CANDIDATE_BRANCH WORK_ORDER_BRANCH PLAN_ID_BRANCH\nexec sh -c "${HS_LOCAL_GATE_CMD:?}"\n' >"$VERIFY_SCRIPT"
   fi
   chmod 700 "$VERIFY_SCRIPT"
 
@@ -3967,6 +3967,7 @@ run_local_ci_verify() {
     HS_CONFIG_LOADER="$_HS_LOADER" \
     HS_CONFIG_REF="$BASE_SHA" \
     HS_LOCAL_GATE_CMD="$_lci_gate_cmd" \
+    HS_CANDIDATE_BRANCH="$_lci_branch" \
     sh "$VERIFY_SCRIPT"); then
     echo '=== MERGE_BLOCKED_CI: local full verification failed ===' >&2
     exit 1

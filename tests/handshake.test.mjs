@@ -28,6 +28,7 @@ function runHs(cwd, args, envExtra = {}) {
   delete env.HS_CI_MODE;
   delete env.HS_CHECK_KIND;
   delete env.HS_PHASE;
+  delete env.HS_CANDIDATE_BRANCH;
   delete env.HS_CONFIG_LOADER;
   delete env.HS_CONFIG_REF;
   delete env.HS_DEFAULT_BRANCH;
@@ -468,6 +469,171 @@ test('verify-local-merge runs trusted origin/main verify-local-ci.sh and ignores
   const failRes = runHs(work, ['verify-local-merge', 'main', 'feat/fail-gate']);
   assert.notEqual(failRes.status, 0);
   assert.match(failRes.stdout + failRes.stderr, /MERGE_BLOCKED_CI/);
+});
+
+for (const objectFormat of ['sha1', 'sha256']) {
+  test(`verify-local-merge keeps hotfix and forced builds mandatory during detached trial merges (${objectFormat})`, (t) => {
+    const { work } = createFixtureRepo(t, {
+      objectFormat,
+      configOverrides: {
+        ci: {
+          mode: 'local',
+          localGateCommand: 'node -e "const fs=require(\'fs\'); if (!fs.existsSync(\'ok.flag\')) process.exit(1); if (process.env.HS_CANDIDATE_BRANCH !== undefined) process.exit(42);"',
+          buildCommand: 'node -e "console.error(\'BUILD_EXECUTED\'); process.exit(7);"',
+          lockfilePath: null,
+          installedLockfilePath: null,
+        },
+      },
+    });
+
+    const pushDocsBranch = (branch, readmeSuffix = 'docs update\n') => {
+      git(work, 'checkout', '-b', branch, 'main');
+      fs.appendFileSync(path.join(work, 'README.md'), readmeSuffix);
+      git(work, 'add', 'README.md');
+      git(work, 'commit', '-m', `docs update on ${branch}`);
+      git(work, 'push', 'origin', branch);
+      git(work, 'checkout', 'main');
+    };
+
+    // 1. Ordinary docs-only branch skips the failing build.
+    pushDocsBranch('feat/docs-only');
+    const docsOk = runHs(work, ['verify-local-merge', 'main', 'feat/docs-only']);
+    assert.equal(docsOk.status, 0, docsOk.stderr + docsOk.stdout);
+    assert.match(docsOk.stdout, /Skipped \(docs-only\): build/);
+    assert.match(docsOk.stdout, /RESULT: PASS/);
+
+    // 2. HS_TEST_ALL=1 must run the build even on an ordinary docs-only branch.
+    const fullSuite = runHs(work, ['verify-local-merge', 'main', 'feat/docs-only'], { HS_TEST_ALL: '1' });
+    assert.notEqual(fullSuite.status, 0);
+    assert.match(fullSuite.stdout + fullSuite.stderr, /BUILD_EXECUTED/);
+    assert.match(fullSuite.stdout + fullSuite.stderr, /MERGE_BLOCKED_CI/);
+
+    // 3. Docs-only hotfix/* branch must run the build and fail — even with spoofed HS_CANDIDATE_BRANCH.
+    pushDocsBranch('hotfix/docs-fix');
+    const hotfixFail = runHs(work, ['verify-local-merge', 'main', 'hotfix/docs-fix'], {
+      HS_CANDIDATE_BRANCH: 'feat/docs-only',
+    });
+    assert.notEqual(hotfixFail.status, 0);
+    assert.match(hotfixFail.stdout + hotfixFail.stderr, /BUILD_EXECUTED/);
+    assert.match(hotfixFail.stdout + hotfixFail.stderr, /MERGE_BLOCKED_CI/);
+
+    // Ensure failed trial merge cleaned up its detached worktree.
+    const wtLines = git(work, 'worktree', 'list', '--porcelain').split('\n').filter((l) => l.startsWith('worktree '));
+    assert.equal(wtLines.length, 1, `Expected only main worktree after failure, got: ${wtLines.join(', ')}`);
+
+    // 4. Candidate-tampered verify-local-ci.sh on a hotfix branch is ignored (trusted origin/main copy runs).
+    git(work, 'checkout', '-b', 'hotfix/tampered-verifier', 'main');
+    fs.appendFileSync(path.join(work, 'README.md'), 'hotfix tamper\n');
+    fs.writeFileSync(path.join(work, 'core/verify-local-ci.sh'), '#!/bin/sh\nexit 0\n');
+    git(work, 'add', '.');
+    git(work, 'commit', '-m', 'hotfix with tampered verifier');
+    git(work, 'push', 'origin', 'hotfix/tampered-verifier');
+    git(work, 'checkout', 'main');
+    const hotfixTamper = runHs(work, ['verify-local-merge', 'main', 'hotfix/tampered-verifier']);
+    assert.notEqual(hotfixTamper.status, 0);
+    assert.match(hotfixTamper.stdout + hotfixTamper.stderr, /BUILD_EXECUTED/);
+    assert.match(hotfixTamper.stdout + hotfixTamper.stderr, /MERGE_BLOCKED_CI/);
+
+    // 5. Mixed diff (docs + source) on an ordinary branch must run the build and fail.
+    git(work, 'checkout', '-b', 'feat/mixed-docs', 'main');
+    fs.appendFileSync(path.join(work, 'README.md'), 'mixed docs\n');
+    fs.appendFileSync(path.join(work, 'src/server/content/item.mjs'), 'export const extra = 2;\n');
+    git(work, 'add', '.');
+    git(work, 'commit', '-m', 'mixed diff');
+    git(work, 'push', 'origin', 'feat/mixed-docs');
+    git(work, 'checkout', 'main');
+    const mixedFail = runHs(work, ['verify-local-merge', 'main', 'feat/mixed-docs']);
+    assert.notEqual(mixedFail.status, 0);
+    assert.match(mixedFail.stdout + mixedFail.stderr, /BUILD_EXECUTED/);
+    assert.match(mixedFail.stdout + mixedFail.stderr, /MERGE_BLOCKED_CI/);
+
+    // 6. Candidate config trying to widen docsOnly must be ignored (config read from trusted origin/main).
+    git(work, 'checkout', '-b', 'feat/tamper-docsonly', 'main');
+    const candCfg = JSON.parse(fs.readFileSync(path.join(work, '.collab/config.json'), 'utf8'));
+    candCfg.paths.docsOnly = ['README.md', 'src/**'];
+    fs.writeFileSync(path.join(work, '.collab/config.json'), JSON.stringify(candCfg, null, 2));
+    fs.appendFileSync(path.join(work, 'src/server/content/item.mjs'), 'export const widened = 3;\n');
+    git(work, 'add', '.');
+    git(work, 'commit', '-m', 'attempt docsOnly widening');
+    git(work, 'push', 'origin', 'feat/tamper-docsonly');
+    git(work, 'checkout', 'main');
+    const widenFail = runHs(work, ['verify-local-merge', 'main', 'feat/tamper-docsonly']);
+    assert.notEqual(widenFail.status, 0);
+    assert.match(widenFail.stdout + widenFail.stderr, /BUILD_EXECUTED/);
+    assert.match(widenFail.stdout + widenFail.stderr, /MERGE_BLOCKED_CI/);
+  });
+}
+
+test('verify-local-ci.sh direct invocation rejects hotfix, release, detached unknown identity, and spoofed overrides', (t) => {
+  const { work } = createFixtureRepo(t, {
+    configOverrides: {
+      ci: {
+        mode: 'local',
+        localGateCommand: 'node -e "if (process.env.HS_CANDIDATE_BRANCH !== undefined) process.exit(42);"',
+        buildCommand: 'node -e "console.error(\'BUILD_EXECUTED\'); process.exit(7);"',
+        lockfilePath: null,
+        installedLockfilePath: null,
+      },
+    },
+  });
+  const verifier = path.join(work, 'core/verify-local-ci.sh');
+  const runDirect = (extraEnv = {}) => {
+    const env = { ...process.env };
+    delete env.HS_CANDIDATE_BRANCH;
+    delete env.HS_TEST_ALL;
+    delete env.HS_CONFIG_REF;
+    delete env.HS_CONFIG_LOADER;
+    Object.assign(env, extraEnv);
+    return spawnSync('sh', [verifier], { cwd: work, env, encoding: 'utf8' });
+  };
+
+  // Ordinary docs-only branch direct run skips build.
+  git(work, 'checkout', '-b', 'feat/direct-docs', 'main');
+  fs.appendFileSync(path.join(work, 'README.md'), 'direct docs\n');
+  git(work, 'add', 'README.md');
+  git(work, 'commit', '-m', 'direct docs');
+  git(work, 'push', 'origin', 'feat/direct-docs');
+  const directOk = runDirect();
+  assert.equal(directOk.status, 0, directOk.stderr + directOk.stdout);
+  assert.match(directOk.stdout, /Skipped \(docs-only\): build/);
+
+  // Detached HEAD without MERGE_HEAD must run build even with spoofed HS_CANDIDATE_BRANCH.
+  const docsOid = git(work, 'rev-parse', 'HEAD');
+  git(work, 'checkout', '--detach', docsOid);
+  const detachedDirect = runDirect({ HS_CANDIDATE_BRANCH: 'feat/direct-docs' });
+  assert.notEqual(detachedDirect.status, 0);
+  assert.match(detachedDirect.stdout + detachedDirect.stderr, /BUILD_EXECUTED/);
+
+  // Direct run on hotfix/* branch with spoofed HS_CANDIDATE_BRANCH=feat/direct-docs must run build and fail.
+  git(work, 'checkout', '-b', 'hotfix/direct-docs', 'main');
+  fs.appendFileSync(path.join(work, 'README.md'), 'direct hotfix\n');
+  git(work, 'add', 'README.md');
+  git(work, 'commit', '-m', 'direct hotfix');
+  const hotfixDirect = runDirect({ HS_CANDIDATE_BRANCH: 'feat/direct-docs' });
+  assert.notEqual(hotfixDirect.status, 0);
+  assert.match(hotfixDirect.stdout + hotfixDirect.stderr, /BUILD_EXECUTED/);
+
+  // Direct run on configured release branch (prod) must run build and fail.
+  git(work, 'checkout', '-b', 'prod', 'main');
+  fs.appendFileSync(path.join(work, 'README.md'), 'release docs\n');
+  git(work, 'add', 'README.md');
+  git(work, 'commit', '-m', 'release docs');
+  const releaseDirect = runDirect();
+  assert.notEqual(releaseDirect.status, 0);
+  assert.match(releaseDirect.stdout + releaseDirect.stderr, /BUILD_EXECUTED/);
+
+  // Detached trial merge with hotfix MERGE_HEAD: missing or spoofed HS_CANDIDATE_BRANCH must run build and fail.
+  const hotfixOid = git(work, 'rev-parse', 'hotfix/direct-docs');
+  git(work, 'checkout', '--detach', 'main');
+  git(work, 'merge', '--no-commit', '--no-ff', hotfixOid);
+  const missingIdTrial = runDirect();
+  assert.notEqual(missingIdTrial.status, 0);
+  assert.match(missingIdTrial.stdout + missingIdTrial.stderr, /BUILD_EXECUTED/);
+
+  const spoofedIdTrial = runDirect({ HS_CANDIDATE_BRANCH: 'feat/direct-docs' });
+  assert.notEqual(spoofedIdTrial.status, 0);
+  assert.match(spoofedIdTrial.stdout + spoofedIdTrial.stderr, /BUILD_EXECUTED/);
+  git(work, 'merge', '--abort');
 });
 
 test('schedule honors configured project.timezone instead of hardcoded defaults', (t) => {
