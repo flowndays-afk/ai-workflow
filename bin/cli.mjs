@@ -1332,6 +1332,30 @@ function planRetiredSkillCleanup({
 /**
  * Vendor ordinary-file scripts, skills, mirrors, and lockfile into a host repository (or verify in check mode).
  */
+function isSelfHostRepo(rootDir) {
+  let cur = path.resolve(rootDir);
+  while (true) {
+    const pkgPath = path.join(cur, 'package.json');
+    if (fs.existsSync(pkgPath)) {
+      try {
+        const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+        if (pkg?.name === 'ai-workflow'
+          && fs.existsSync(path.join(cur, 'bin', 'cli.mjs'))
+          && fs.existsSync(path.join(cur, 'core', 'handshake.sh'))
+          && fs.existsSync(path.join(cur, 'core', 'config-loader.mjs'))
+          && fs.existsSync(path.join(cur, 'skills', 'registry.json'))) {
+          return true;
+        }
+      } catch {
+        // Continue checking parent directories.
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) return false;
+    cur = parent;
+  }
+}
+
 export function syncRepo({
   cwd = process.cwd(),
   source = null,
@@ -1344,6 +1368,11 @@ export function syncRepo({
   const rootDir = path.resolve(cwd);
   if (!fs.existsSync(rootDir)) {
     throw new Error(`Target directory does not exist: ${rootDir}`);
+  }
+  if (!check && isSelfHostRepo(rootDir)) {
+    throw new Error(
+      `Refusing to vendor ai-workflow into itself (${rootDir}). Use the pinned self-host launcher (\`node scripts/self-host.mjs\`) instead; see docs/self-host.md.`,
+    );
   }
 
   const lockState = readLockfileState(rootDir);
@@ -1955,6 +1984,11 @@ export function initRepo({
   const rootDir = path.resolve(cwd);
   if (!VALID_PRESETS.has(preset)) {
     throw new Error(`Invalid --preset "${preset}". Expected one of: ${Array.from(VALID_PRESETS).join(', ')}`);
+  }
+  if (isSelfHostRepo(rootDir)) {
+    throw new Error(
+      `Refusing to vendor ai-workflow into itself (${rootDir}). Use the pinned self-host launcher (\`node scripts/self-host.mjs\`) instead; see docs/self-host.md.`,
+    );
   }
   const normConfigPath = assertSafeRelativePath(configPath, '--config-path');
   fs.mkdirSync(rootDir, { recursive: true });

@@ -1,0 +1,141 @@
+{
+  "$schema": "./config/config.schema.json",
+  "schemaVersion": 1,
+  "project": {
+    "name": "ai-workflow",
+    "repo": "flowndays-afk/ai-workflow",
+    "owner": "flowndays-afk",
+    "timezone": "UTC"
+  },
+  "branches": {
+    "default": "main",
+    "release": null,
+    "orders": "work-orders",
+    "planIds": "plan-ids"
+  },
+  "agents": {
+    "allowed": ["claude", "codex", "antigravity"],
+    "models": {
+      "standard": "STANDARD",
+      "advanced": "ADVANCED"
+    }
+  },
+  "schedule": {
+    "dayStartHour": 9,
+    "dayEndHour": 1,
+    "staleMinutes": 30
+  },
+  "paths": {
+    "protected": [
+      "workflow.config.json",
+      "package.json",
+      "config/**",
+      "bin/**",
+      "core/**",
+      "scripts/**",
+      ".github/**",
+      "skills/**",
+      "templates/**",
+      "LICENSE",
+      "SECURITY.md",
+      "CONTRIBUTING.md"
+    ],
+    "trustRoot": [
+      "workflow.config.json",
+      "package.json",
+      "config/**",
+      "bin/cli.mjs",
+      "core/handshake.sh",
+      "core/verify-local-ci.sh",
+      "core/config-loader.mjs",
+      "core/review-route.mjs",
+      "core/review-carryover.mjs",
+      "scripts/self-host.mjs",
+      "scripts/leak-check.mjs",
+      "scripts/validate-examples.mjs",
+      ".github/**"
+    ],
+    "forcedR3": [
+      "workflow.config.json",
+      "package.json",
+      "config/**",
+      "bin/**",
+      "core/**",
+      "scripts/**",
+      ".github/**",
+      "skills/**"
+    ],
+    "failClosedPrefixes": [
+      "bin/",
+      "core/",
+      "scripts/",
+      "config/",
+      ".github/"
+    ],
+    "ordinaryAllowlist": [],
+    "nonDelegableTopicPatterns": [
+      "\\bsecurity\\b",
+      "\\btrust root\\b",
+      "\\brelease\\b",
+      "\\bcredentials?\\b",
+      "\\bpin promotion\\b"
+    ],
+    "globalInputs": [
+      "package.json",
+      "workflow.config.json",
+      "config/config.schema.json"
+    ],
+    "docsOnly": [
+      "README.md",
+      "docs/**/*.md",
+      "docs/**/*.txt",
+      ".editorconfig",
+      ".gitignore"
+    ]
+  },
+  "ci": {
+    "mode": "local",
+    "localGateCommand": "env -u HS_CONFIG_LOADER -u HS_CONFIG_REF npm run verify",
+    "affectedCommand": null,
+    "buildCommand": null,
+    "lockfilePath": null,
+    "installedLockfilePath": null
+  },
+  "policy": {
+    "legacyMergeCutoffId": 0,
+    "fixedP0Ids": [],
+    "newPriorityRuleMinId": 1,
+    "decisionBasisPatterns": [
+      "\\bPLAN\\.md\\b",
+      "\\borders/1/PLAN\\.md\\b",
+      "\\bDEC-[0-9]+\\b"
+    ],
+    "requireDeployNo": true,
+    "maxRounds": 3,
+    "maxStackedChain": 3,
+    "maxUnbackfilledSelfReviewR3": 5,
+    "promotionStreakThreshold": 3
+  },
+  "features": {
+    "factories": false,
+    "stackedPrs": false,
+    "decisionAgent": false,
+    "dashboard": false,
+    "selfReviewFallback": false,
+    "singleVendorR3Preauthorized": false,
+    "bypassGrants": false,
+    "minorFixAfterPass": false,
+    "reviewCarryover": true,
+    "batchWorkOrders": false
+  },
+  "skills": {
+    "sourceRoot": "skills",
+    "generatedTargets": [],
+    "forbidRepoSymlinks": true,
+    "lenses": [
+      "skills/lenses/lens-domain-compliance.md",
+      "skills/lenses/lens-contract-regression.md"
+    ],
+    "domains": []
+  }
+}

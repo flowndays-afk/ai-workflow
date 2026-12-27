@@ -125,6 +125,7 @@ Never force-push or reset a ledger branch that already contains published IDs or
 
 - [`docs/architecture.md`](docs/architecture.md) — 3-branch Git topology, vendored layout, modules, and independence topologies
 - [`docs/security-model.md`](docs/security-model.md) — threat model, trusted extraction, protected floor, exception controls, and release isolation
+- [`docs/self-host.md`](docs/self-host.md) — self-hosting `ai-workflow` under a pinned trusted runtime without vendoring into itself
 - [`docs/roadmap-autonomous.md`](docs/roadmap-autonomous.md) — M0 -> M3 autonomous multi-model architecture blueprint and `design-discuss-v1` protocol
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — development rules, leak guard, SHA-1/SHA-256 requirements, and PR workflow
 - [`SECURITY.md`](SECURITY.md) — supported versions, private disclosure, and known attribution limits
