@@ -28,6 +28,7 @@ export function runHs(cwd, args, envExtra = {}) {
     'HS_CI_MODE',
     'HS_CHECK_KIND',
     'HS_PHASE',
+    'HS_CANDIDATE_BRANCH',
     'HS_CONFIG_LOADER',
     'HS_CONFIG_REF',
     'HS_DEFAULT_BRANCH',

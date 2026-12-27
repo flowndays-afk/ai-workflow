@@ -7,7 +7,8 @@ set -eu
 umask 077
 
 # Never let caller handshake/ledger env vars contaminate isolated test runs.
-unset HS_AGENT HS_ROLE HS_CLAIM HS_CI_MODE HS_CHECK_KIND HS_PHASE WORK_ORDER_BRANCH PLAN_ID_BRANCH
+candidate_branch="${HS_CANDIDATE_BRANCH:-}"
+unset HS_AGENT HS_ROLE HS_CLAIM HS_CI_MODE HS_CHECK_KIND HS_PHASE HS_CANDIDATE_BRANCH WORK_ORDER_BRANCH PLAN_ID_BRANCH
 
 logs=$(mktemp -d)
 loader_tmp=""
@@ -122,18 +123,62 @@ EOF
   [ "$_count" -gt 0 ]
 }
 
+branch_forbids_build_skip() {
+  _bf_name="$1"
+  case "$_bf_name" in
+    ''|-*|hotfix/*|refs/heads/hotfix/*|origin/hotfix/*|refs/remotes/origin/hotfix/*) return 0 ;;
+  esac
+  if [ -n "$release_branch" ]; then
+    case "$_bf_name" in
+      "$release_branch"|"refs/heads/$release_branch"|"origin/$release_branch"|"refs/remotes/origin/$release_branch") return 0 ;;
+    esac
+  fi
+  return 1
+}
+
+is_valid_branch_name() {
+  _vb_name="$1"
+  case "$_vb_name" in
+    ''|-*|refs/*) return 1 ;;
+  esac
+  git check-ref-format --branch "$_vb_name" >/dev/null 2>&1
+}
+
 run_build=true
 if [ -n "$build_cmd" ] && [ "$TEST_ALL" != "1" ]; then
   cur_branch=$(git branch --show-current 2>/dev/null || true)
+  mh=$(git rev-parse -q --verify MERGE_HEAD 2>/dev/null || true)
   skip_eligible=true
-  case "$cur_branch" in
-    hotfix/*) skip_eligible=false ;;
-  esac
-  if [ -n "$release_branch" ] && [ "$cur_branch" = "$release_branch" ]; then
+
+  if [ -n "$cur_branch" ]; then
+    if branch_forbids_build_skip "$cur_branch" || ! is_valid_branch_name "$cur_branch"; then
+      skip_eligible=false
+    fi
+    if [ -n "$candidate_branch" ]; then
+      if [ "$candidate_branch" != "$cur_branch" ] || branch_forbids_build_skip "$candidate_branch" || ! is_valid_branch_name "$candidate_branch"; then
+        skip_eligible=false
+      fi
+    fi
+  elif [ -n "$mh" ]; then
+    # Detached trial merge: require explicit valid non-hotfix/non-release candidate identity matching MERGE_HEAD.
+    if [ -z "$candidate_branch" ] || branch_forbids_build_skip "$candidate_branch" || ! is_valid_branch_name "$candidate_branch"; then
+      skip_eligible=false
+    fi
+  else
+    # Detached HEAD without verified candidate identity: fail closed and run build.
     skip_eligible=false
   fi
+
+  # When candidate identity is supplied during a trial merge, require origin/<candidate> to match MERGE_HEAD.
+  if [ "$skip_eligible" = true ] && [ -n "$mh" ] && [ -n "$candidate_branch" ]; then
+    _cand_oid=$(git rev-parse -q --verify "refs/remotes/origin/${candidate_branch}^{commit}" 2>/dev/null || true)
+    if [ "$_cand_oid" != "$mh" ]; then
+      skip_eligible=false
+    fi
+  fi
+
   if [ "$skip_eligible" = true ] && [ -z "$(git ls-files --others --exclude-standard)" ]; then
-    if mh=$(git rev-parse -q --verify MERGE_HEAD 2>/dev/null); then
+    if [ -n "$mh" ]; then
       if is_docs_only_diff HEAD "$mh"; then
         run_build=false
       fi
