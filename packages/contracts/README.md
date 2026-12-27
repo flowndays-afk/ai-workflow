@@ -3,7 +3,7 @@
 Versioned v1 data contracts, fail-closed validators, merge-authorization guards, and pure legacy format adapters for `ai-workflow`.
 
 - **Dependencies**: None (zero external runtime deps; zero imports from `core/`, `bin/`, or `scripts/`).
-- **Authority**: Read-only schema layer. Git ledger branches (`work-orders`, `plan-ids`) remain the sole source of truth.
+- **Authority**: Read-only schema layer. Git ledger branches (`work-orders`, `plan-ids`) remain the sole source of truth. `canAuthorizeMerge()` returning `{ authorized: true }` is a necessary precondition only and never replaces the trusted `core/handshake.sh merge-pr` gate.
 - **Public entrypoint**: `packages/contracts/index.mjs`.
 - **Synthetic fixtures**: `packages/contracts/fixtures/index.mjs` (valid and invalid SHA-1 and SHA-256 payloads).
 - **Standalone test**: `node --test tests/contracts.test.mjs` (or `npm run test:contracts`).

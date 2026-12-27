@@ -25,12 +25,13 @@ export const SIGNAL_KINDS = Object.freeze([
   'SYNC_REVIEWER',
 ]);
 
+export const SYNC_ACTIONS = Object.freeze(['PROPOSE', 'DECIDE', 'TALK']);
 export const MERGE_DIRECTIVES = Object.freeze(['HOLD', 'squash']);
 export const ORDER_STATES = Object.freeze(['NEW', 'CLAIMED', 'BLOCKED', 'DONE', 'CANCELLED']);
 export const ROLE_STATUSES = Object.freeze(['OPEN', 'PENDING', 'STARTED', 'LEGACY']);
 export const PRIORITY_LEVELS = Object.freeze(['P0', 'P1', 'P2', 'P3']);
 export const RISK_LEVELS = Object.freeze(['R0', 'R1', 'R2', 'R3']);
-export const WORKFLOW_TIERS = Object.freeze(['AUTO', 'SOLO', 'CROSS', 'CRITICAL']);
+export const WORKFLOW_TIERS = Object.freeze(['CROSS', 'SWARM', 'CRITICAL']);
 export const MERGE_POLICIES = Object.freeze(['AUTO_AFTER_PASS', 'HUMAN_APPROVAL']);
 export const EVIDENCE_STATUSES = Object.freeze(['pass', 'fail', 'skipped', 'error']);
 export const VERIFICATION_VERDICTS = Object.freeze(['tests-only']);
@@ -39,7 +40,7 @@ export const OBJECT_FORMATS = Object.freeze(['sha1', 'sha256']);
 const SHA256_OID_RE = /^[0-9a-f]{64}$/;
 const SHA1_OID_RE = /^[0-9a-f]{40}$/;
 const SEMVER_RE = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/;
-const ISO_UTC_RE = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,3})?Z$/;
+const ISO_TS_RE = /^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]{1,3}))?(Z|([+-])([0-9]{2}):([0-9]{2}))$/;
 const ORDER_ID_RE = /^[1-9][0-9]*[a-z]?$/;
 const ACTOR_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
@@ -61,6 +62,14 @@ function fail(code, message, field = null) {
   throw new ContractValidationError(code, message, field);
 }
 
+function safeDisplay(value) {
+  try {
+    return String(value);
+  } catch {
+    return Object.prototype.toString.call(value);
+  }
+}
+
 function isPlainObject(value) {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -80,7 +89,7 @@ function requireNonEmptyString(value, field) {
 
 function requireEnum(value, allowed, field) {
   if (typeof value !== 'string' || !allowed.includes(value)) {
-    fail('INVALID_STATUS', `${field} must be one of [${allowed.join(', ')}] (got ${String(value)})`, field);
+    fail('INVALID_STATUS', `${field} must be one of [${allowed.join(', ')}] (got ${safeDisplay(value)})`, field);
   }
   return value;
 }
@@ -115,14 +124,65 @@ function requireOid(value, field, expectedFormat = null) {
   return value;
 }
 
-function requireIsoUtc(value, field) {
+/**
+ * Parse a strict ISO-8601 timestamp (Z or ±HH:MM offset), reject impossible calendar
+ * dates (e.g., 2026-02-30), and normalize to UTC (`YYYY-MM-DDTHH:MM:SSZ` or with `.sss`).
+ * @param {unknown} value
+ * @param {string} field
+ * @param {{ allowOffset?: boolean }} [options]
+ * @returns {string}
+ */
+function normalizeIsoUtc(value, field, { allowOffset = false } = {}) {
   if (value === undefined || value === null || value === '') {
     fail('MISSING_FIELD', `${field} is required`, field);
   }
-  if (typeof value !== 'string' || !ISO_UTC_RE.test(value) || Number.isNaN(Date.parse(value))) {
-    fail('INVALID_FORMAT', `${field} must be a valid ISO-8601 UTC timestamp (YYYY-MM-DDTHH:MM:SSZ)`, field);
+  if (typeof value !== 'string') {
+    fail('INVALID_FORMAT', `${field} must be an ISO-8601 timestamp string`, field);
   }
-  return value;
+  const m = value.match(ISO_TS_RE);
+  if (!m) {
+    fail('INVALID_FORMAT', `${field} must be a valid ISO-8601 timestamp (got ${safeDisplay(value)})`, field);
+  }
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = Number(m[6]);
+  const tz = m[8];
+  const offSign = m[9];
+  const offHour = m[10] !== undefined ? Number(m[10]) : 0;
+  const offMin = m[11] !== undefined ? Number(m[11]) : 0;
+
+  if (!allowOffset && tz !== 'Z') {
+    fail('INVALID_FORMAT', `${field} must use UTC Z suffix (got ${safeDisplay(value)})`, field);
+  }
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+    fail('INVALID_FORMAT', `${field} contains an out-of-range date or time component`, field);
+  }
+  if (offHour > 23 || offMin > 59) {
+    fail('INVALID_FORMAT', `${field} contains an invalid timezone offset`, field);
+  }
+  // Reject impossible calendar dates like 2026-02-30 by round-tripping UTC fields.
+  const checkDate = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  if (
+    checkDate.getUTCFullYear() !== year
+    || checkDate.getUTCMonth() !== month - 1
+    || checkDate.getUTCDate() !== day
+  ) {
+    fail('INVALID_FORMAT', `${field} is not a real calendar date (${safeDisplay(value)})`, field);
+  }
+  const parsedMs = Date.parse(value);
+  if (Number.isNaN(parsedMs)) {
+    fail('INVALID_FORMAT', `${field} could not be parsed as a valid timestamp`, field);
+  }
+  const offsetSign = offSign === '-' ? '-' : '+';
+  void offsetSign;
+  return new Date(parsedMs).toISOString().replace(/\.000Z$/, 'Z');
+}
+
+function requireIsoUtc(value, field) {
+  return normalizeIsoUtc(value, field, { allowOffset: false });
 }
 
 function requireActor(value, field, { nullable = false } = {}) {
@@ -143,7 +203,7 @@ function requireActor(value, field, { nullable = false } = {}) {
  */
 export function parseSemver(value) {
   if (typeof value !== 'string' || !SEMVER_RE.test(value)) {
-    fail('INVALID_FORMAT', `version must be strict semver X.Y.Z (got ${String(value)})`, 'version');
+    fail('INVALID_FORMAT', `version must be strict semver X.Y.Z (got ${safeDisplay(value)})`, 'version');
   }
   const [major, minor, patch] = value.split('.').map(Number);
   return { major, minor, patch, raw: value };
@@ -173,7 +233,7 @@ function validateEnvelope(obj, expectedSchema, label) {
     fail('MISSING_FIELD', 'schema is required', 'schema');
   }
   if (obj.schema !== expectedSchema) {
-    fail('INVALID_FORMAT', `schema must be "${expectedSchema}" (got "${String(obj.schema)}")`, 'schema');
+    fail('INVALID_FORMAT', `schema must be "${expectedSchema}" (got "${safeDisplay(obj.schema)}")`, 'schema');
   }
   if (!('version' in obj) || obj.version === undefined || obj.version === null) {
     fail('MISSING_FIELD', 'version is required', 'version');
@@ -183,6 +243,8 @@ function validateEnvelope(obj, expectedSchema, label) {
 
 /**
  * Validate a v1 HandshakeSignal contract object.
+ * Extra unknown fields on 1.x.y are intentionally dropped from the frozen output
+ * to allow additive minor evolution; unknown majors and invalid known fields fail closed.
  * @param {Record<string, any>} signal
  */
 export function validateHandshakeSignal(signal) {
@@ -204,6 +266,13 @@ export function validateHandshakeSignal(signal) {
     round = signal.round;
   }
 
+  let syncAction = null;
+  if (kind === 'SYNC_BUILDER' || kind === 'SYNC_REVIEWER') {
+    syncAction = requireEnum(signal.syncAction, SYNC_ACTIONS, 'syncAction');
+  } else if (signal.syncAction !== null && signal.syncAction !== undefined) {
+    fail('INVALID_FORMAT', `syncAction must be null for kind ${kind}`, 'syncAction');
+  }
+
   let readySha = null;
   let baseSha = null;
   let reviewerAgent = null;
@@ -216,9 +285,6 @@ export function validateHandshakeSignal(signal) {
     reviewerAgent = requireActor(signal.reviewerAgent, 'reviewerAgent');
     mergeDirective = requireEnum(signal.mergeDirective, MERGE_DIRECTIVES, 'mergeDirective');
     deployDirective = requireNonEmptyString(signal.deployDirective, 'deployDirective');
-    if (kind === 'PASS' && signal.mergeDirective !== 'HOLD' && signal.mergeDirective !== 'squash') {
-      fail('INVALID_STATUS', 'PASS signal requires mergeDirective HOLD or squash', 'mergeDirective');
-    }
   } else {
     if (signal.readySha !== null && signal.readySha !== undefined) {
       readySha = requireOid(signal.readySha, 'readySha', fmt);
@@ -248,6 +314,7 @@ export function validateHandshakeSignal(signal) {
     version: signal.version,
     objectFormat: fmt,
     kind,
+    syncAction,
     round,
     branch,
     commitSha,
@@ -294,8 +361,8 @@ export function validateOrderSnapshot(snapshot) {
     ? null
     : requireOid(snapshot.reviewerClaim, 'reviewerClaim', fmt);
 
-  if (builderAgent && reviewerAgent && builderAgent === reviewerAgent) {
-    fail('INVALID_BINDING', `builderAgent and reviewerAgent must be distinct (both "${builderAgent}")`, 'reviewerAgent');
+  if (workflow !== 'SWARM' && builderAgent && reviewerAgent && builderAgent === reviewerAgent) {
+    fail('INVALID_BINDING', `builderAgent and reviewerAgent must be distinct for ${workflow} (both "${builderAgent}")`, 'reviewerAgent');
   }
   if (!Array.isArray(snapshot.after)) {
     fail('INVALID_TYPE', 'after must be an array of order IDs', 'after');
@@ -399,16 +466,18 @@ export function validateVerificationEvidence(evidence) {
 /**
  * Reject stale verification evidence when base, candidate, or expiry no longer matches.
  * @param {Record<string, any>} evidence
- * @param {{ expectedBaseCommit: string; expectedCandidateCommit: string; now?: string }} context
+ * @param {{ expectedBaseCommit: string; expectedCandidateCommit: string; now?: string }} [context]
  */
-export function assertEvidenceNotStale(evidence, {
-  expectedBaseCommit,
-  expectedCandidateCommit,
-  now = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
-}) {
+export function assertEvidenceNotStale(evidence, context = {}) {
+  requireObject(context, 'context');
+  const {
+    expectedBaseCommit,
+    expectedCandidateCommit,
+    now = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+  } = context;
   const valid = validateVerificationEvidence(evidence);
-  const expBase = requireOid(expectedBaseCommit, 'expectedBaseCommit');
-  const expCand = requireOid(expectedCandidateCommit, 'expectedCandidateCommit');
+  const expBase = requireOid(expectedBaseCommit, 'expectedBaseCommit', valid.objectFormat);
+  const expCand = requireOid(expectedCandidateCommit, 'expectedCandidateCommit', valid.objectFormat);
   const nowIso = requireIsoUtc(now, 'now');
 
   if (valid.baseCommit !== expBase) {
@@ -424,32 +493,57 @@ export function assertEvidenceNotStale(evidence, {
 }
 
 /**
- * Evaluate whether a combination of OrderSnapshot, HandshakeSignal, and
- * VerificationEvidence satisfies automated merge preconditions.
- * A self-reported test PASS alone can NEVER authorize a merge.
- * @param {{ order: Record<string, any>; signal: Record<string, any>; evidence: Record<string, any>; expectedBaseCommit: string; expectedCandidateCommit: string; now?: string }} input
+ * Evaluate whether an OrderSnapshot, HandshakeSignal, and VerificationEvidence satisfy
+ * automated merge preconditions.
+ *
+ * IMPORTANT: `{ authorized: true }` is a necessary precondition only and NEVER replaces
+ * the trusted `core/handshake.sh merge-pr` gate. A self-reported test PASS alone can
+ * NEVER authorize a merge.
+ * @param {{ order: Record<string, any>; signal: Record<string, any>; evidence: Record<string, any>; expectedBaseCommit: string; expectedCandidateCommit: string; now?: string }} [input]
  * @returns {{ authorized: boolean; reason: string }}
  */
-export function canAuthorizeMerge({
-  order,
-  signal,
-  evidence,
-  expectedBaseCommit,
-  expectedCandidateCommit,
-  now = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
-}) {
+export function canAuthorizeMerge(input = {}) {
+  requireObject(input, 'input');
+  const {
+    order,
+    signal,
+    evidence,
+    expectedBaseCommit,
+    expectedCandidateCommit,
+    now = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+  } = input;
+
   const validOrder = validateOrderSnapshot(order);
   const validSignal = validateHandshakeSignal(signal);
   const validEvidence = validateVerificationEvidence(evidence);
+  const nowIso = requireIsoUtc(now, 'now');
 
+  if (
+    validOrder.objectFormat !== validSignal.objectFormat
+    || validSignal.objectFormat !== validEvidence.objectFormat
+  ) {
+    return { authorized: false, reason: 'object-format-mismatch' };
+  }
   if (validOrder.mergePolicy !== 'AUTO_AFTER_PASS') {
     return { authorized: false, reason: 'owner-approval-required' };
+  }
+  if (validOrder.workflow === 'SWARM') {
+    return { authorized: false, reason: 'swarm-requires-owner' };
   }
   if (validOrder.risk === 'R3' || validOrder.workflow === 'CRITICAL') {
     return { authorized: false, reason: 'critical-or-r3-requires-owner' };
   }
   if (validOrder.state !== 'CLAIMED') {
     return { authorized: false, reason: `order-state-${validOrder.state.toLowerCase()}` };
+  }
+  if (!validOrder.builderAgent || validOrder.builderStatus !== 'STARTED' || !validOrder.builderClaim) {
+    return { authorized: false, reason: 'builder-not-started' };
+  }
+  if (!validOrder.reviewerAgent || validOrder.reviewerStatus !== 'STARTED' || !validOrder.reviewerClaim) {
+    return { authorized: false, reason: 'reviewer-not-started' };
+  }
+  if (validSignal.branch !== validOrder.branch) {
+    return { authorized: false, reason: 'branch-mismatch' };
   }
   if (validSignal.kind !== 'PASS') {
     return { authorized: false, reason: 'missing-independent-review-pass' };
@@ -460,8 +554,11 @@ export function canAuthorizeMerge({
   if (validSignal.deployDirective !== 'NO') {
     return { authorized: false, reason: 'deploy-not-disabled' };
   }
-  if (!validOrder.builderAgent || validSignal.reviewerAgent === validOrder.builderAgent) {
+  if (validSignal.reviewerAgent === validOrder.builderAgent) {
     return { authorized: false, reason: 'same-actor-review' };
+  }
+  if (validSignal.reviewerAgent !== validOrder.reviewerAgent) {
+    return { authorized: false, reason: 'reviewer-mismatch' };
   }
   if (validSignal.baseSha !== expectedBaseCommit) {
     return { authorized: false, reason: 'stale-review-base' };
@@ -472,28 +569,80 @@ export function canAuthorizeMerge({
   if (validEvidence.status !== 'pass' || validEvidence.exitCode !== 0) {
     return { authorized: false, reason: `verification-${validEvidence.status}` };
   }
+  if (!validEvidence.expiresAt) {
+    return { authorized: false, reason: 'missing-evidence-expiry' };
+  }
+  if (Date.parse(validEvidence.recordedAt) > Date.parse(nowIso)) {
+    return { authorized: false, reason: 'evidence-from-future' };
+  }
   try {
-    assertEvidenceNotStale(validEvidence, { expectedBaseCommit, expectedCandidateCommit, now });
+    assertEvidenceNotStale(validEvidence, { expectedBaseCommit, expectedCandidateCommit, now: nowIso });
   } catch {
     return { authorized: false, reason: 'stale-verification-evidence' };
   }
   return { authorized: true, reason: 'auto-after-pass-preconditions-met' };
 }
 
+function parseLegacyTag(tag) {
+  if (typeof tag !== 'string' || !tag.trim()) return null;
+  const clean = tag.trim();
+  const readyMatch = clean.match(/^BUILD:READY:([1-9][0-9]*)$/);
+  if (readyMatch) return { kind: 'READY', round: Number(readyMatch[1]), syncAction: null };
+  const fixMatch = clean.match(/^REVIEW:FIX:([1-9][0-9]*)$/);
+  if (fixMatch) return { kind: 'FIX', round: Number(fixMatch[1]), syncAction: null };
+  if (clean === 'REVIEW:PASS') return { kind: 'PASS', round: null, syncAction: null };
+  if (clean === 'BUILD:MINOR_FIX') return { kind: 'MINOR_FIX', round: null, syncAction: null };
+  if (clean === 'BUILD:ABORT') return { kind: 'ABORT', round: null, syncAction: null };
+  if (clean === 'REVIEW:ESCALATE') return { kind: 'ESCALATE', round: null, syncAction: null };
+  const syncMatch = clean.match(/^SYNC:(PROPOSE|DECIDE|TALK):(BUILDER|REVIEWER)$/);
+  if (syncMatch) {
+    return {
+      kind: syncMatch[2] === 'BUILDER' ? 'SYNC_BUILDER' : 'SYNC_REVIEWER',
+      round: null,
+      syncAction: syncMatch[1],
+    };
+  }
+  fail('INVALID_STATUS', `Unsupported legacy signal tag "${safeDisplay(clean)}"`, 'tag');
+}
+
 /**
  * Adapt legacy parseBranchSignal() output (core/order-dashboard.mjs) into a validated v1 HandshakeSignal.
- * Note: parseBranchSignal() truncates `sha` to 7 chars for display; callers must supply the full
- * 40-hex or 64-hex `commitSha` option (short SHAs fail closed with INVALID_OID).
+ * - Requires full 40-hex or 64-hex `commitSha` (parseBranchSignal() truncates `sha` to 7 chars).
+ * - Converts ISO timestamps with timezone offsets (e.g., `+01:00`) to UTC; throws MISSING_FIELD if absent.
+ * - Enforces `passBindingValid === true` for `[REVIEW:PASS]` commits ([7-F2]).
+ * - Preserves `BUILD:MINOR_FIX` and exact `SYNC:(PROPOSE|DECIDE|TALK):(BUILDER|REVIEWER)` tags ([7-F5]).
  * @param {Record<string, any>} legacy
- * @param {{ branch: string; commitSha?: string; createdAt?: string }} options
+ * @param {{ branch: string; commitSha?: string; createdAt?: string }} [options]
  */
-export function adaptLegacySignal(legacy, { branch, commitSha, createdAt }) {
+export function adaptLegacySignal(legacy, options = {}) {
   requireObject(legacy, 'legacySignal');
+  requireObject(options, 'options');
+  const { branch, commitSha, createdAt } = options;
+
+  let kind = legacy.kind;
+  let round = legacy.round ?? null;
+  let syncAction = legacy.syncAction ?? null;
+
+  if (legacy.tag !== undefined && legacy.tag !== null && legacy.tag !== '') {
+    const parsedTag = parseLegacyTag(legacy.tag);
+    kind = parsedTag.kind;
+    round = parsedTag.round;
+    syncAction = parsedTag.syncAction;
+  }
+
+  if (kind === 'PASS' && legacy.passBindingValid !== true) {
+    fail('INVALID_BINDING', 'Legacy PASS signal must have passBindingValid === true', 'passBindingValid');
+  }
+
+  const rawTimestamp = createdAt ?? legacy.committedAt;
+  const normalizedCreatedAt = normalizeIsoUtc(rawTimestamp, 'createdAt', { allowOffset: true });
+
   return validateHandshakeSignal({
     schema: HANDSHAKE_SIGNAL_SCHEMA,
     version: CONTRACT_VERSION,
-    kind: legacy.kind,
-    round: legacy.round ?? null,
+    kind,
+    syncAction,
+    round,
     branch,
     commitSha: commitSha ?? legacy.commitSha ?? legacy.sha,
     readySha: legacy.readySha ?? null,
@@ -501,24 +650,47 @@ export function adaptLegacySignal(legacy, { branch, commitSha, createdAt }) {
     reviewerAgent: legacy.reviewerAgent ?? null,
     mergeDirective: legacy.mergeDirective ?? null,
     deployDirective: legacy.deployDirective ?? null,
-    summary: legacy.summary || legacy.kind,
+    summary: legacy.summary || kind,
     source: legacy.source ?? 'commit',
-    createdAt: createdAt ?? (legacy.committedAt || '2026-01-01T00:00:00Z'),
+    createdAt: normalizedCreatedAt,
   });
 }
 
+function normalizeLegacyRole(rawAgent, rawStatus) {
+  if (rawAgent === undefined || rawAgent === null || rawAgent === '' || rawAgent === 'OPEN') {
+    const status = (rawStatus === undefined || rawStatus === null || rawStatus === '') ? 'OPEN' : rawStatus;
+    return { agent: null, status };
+  }
+  const status = (rawStatus === undefined || rawStatus === null || rawStatus === '') ? 'LEGACY' : rawStatus;
+  return { agent: rawAgent, status };
+}
+
 /**
- * Adapt a legacy order header/ledger record into a validated v1 OrderSnapshot.
+ * Adapt a legacy order record (e.g., parseLedgerCommits() output) into a validated v1 OrderSnapshot.
+ * - Maps unclaimed `'OPEN'` roles to `null` with status `'OPEN'` ([7-F3]).
+ * - Requires explicit `state` and `capturedAt` (no silent `'NEW'` or `'2026-01-01'` defaults).
  * @param {Record<string, any>} legacy
- * @param {{ ledgerTipSha: string; capturedAt?: string }} options
+ * @param {{ ledgerTipSha: string; capturedAt: string }} [options]
  */
-export function adaptLegacyOrderSnapshot(legacy, { ledgerTipSha, capturedAt = '2026-01-01T00:00:00Z' }) {
+export function adaptLegacyOrderSnapshot(legacy, options = {}) {
   requireObject(legacy, 'legacyOrder');
+  requireObject(options, 'options');
+  const { ledgerTipSha, capturedAt } = options;
+
+  if (legacy.state === undefined || legacy.state === null || legacy.state === '') {
+    fail('MISSING_FIELD', 'state is required when adapting a legacy order snapshot', 'state');
+  }
+  const normalizedCapturedAt = normalizeIsoUtc(capturedAt, 'capturedAt', { allowOffset: true });
+
   const parseCsv = (val) => {
     if (Array.isArray(val)) return val.map((v) => String(v).trim()).filter(Boolean);
     if (typeof val !== 'string' || !val.trim()) return [];
     return val.split(',').map((v) => v.trim()).filter(Boolean);
   };
+
+  const builder = normalizeLegacyRole(legacy.builder ?? legacy.BUILDER, legacy.builderStatus ?? legacy.BUILDER_STATUS);
+  const reviewer = normalizeLegacyRole(legacy.reviewer ?? legacy.REVIEWER, legacy.reviewerStatus ?? legacy.REVIEWER_STATUS);
+
   return validateOrderSnapshot({
     schema: ORDER_SNAPSHOT_SCHEMA,
     version: CONTRACT_VERSION,
@@ -527,36 +699,80 @@ export function adaptLegacyOrderSnapshot(legacy, { ledgerTipSha, capturedAt = '2
     title: legacy.title ?? legacy.TITLE,
     base: legacy.base ?? legacy.BASE ?? 'main',
     branch: legacy.branch ?? legacy.BRANCH,
-    state: legacy.state ?? 'NEW',
+    state: legacy.state,
     priority: legacy.priority ?? legacy.PRIORITY ?? 'P2',
     risk: legacy.risk ?? legacy.RISK ?? 'R2',
     workflow: legacy.workflow ?? legacy.WORKFLOW ?? 'CROSS',
     mergePolicy: legacy.mergePolicy ?? legacy.MERGE_POLICY ?? 'HUMAN_APPROVAL',
-    builderAgent: legacy.builder ?? legacy.BUILDER ?? null,
-    builderStatus: legacy.builderStatus ?? legacy.BUILDER_STATUS ?? 'OPEN',
+    builderAgent: builder.agent,
+    builderStatus: builder.status,
     builderClaim: legacy.builderClaim ?? legacy.BUILDER_CLAIM ?? null,
-    reviewerAgent: legacy.reviewer ?? legacy.REVIEWER ?? null,
-    reviewerStatus: legacy.reviewerStatus ?? legacy.REVIEWER_STATUS ?? 'OPEN',
+    reviewerAgent: reviewer.agent,
+    reviewerStatus: reviewer.status,
     reviewerClaim: legacy.reviewerClaim ?? legacy.REVIEWER_CLAIM ?? null,
     after: parseCsv(legacy.after ?? legacy.AFTER),
     writeScope: parseCsv(legacy.writeScope ?? legacy.WRITE_SCOPE),
-    capturedAt,
+    capturedAt: normalizedCapturedAt,
   });
 }
 
 /**
- * Adapt a legacy self-host gate or verify-local-merge summary into a validated v1 VerificationEvidence.
- * Always forces verdict='tests-only' and authorizesMerge=false.
+ * Adapt a legacy `scripts/self-host.mjs` `runPinnedGate()` result object into a validated v1
+ * VerificationEvidence.
+ * - Rejects non-integer `status` and contradictory `ok` / `resultStatus` / `exitCode` values ([7-F6]).
+ * - Requires explicit boolean `isolatedEnv` (via `raw.isolatedEnv` or `options.isolatedEnv`).
+ * - Requires explicit `recordedAt` timestamp (no silent `'2026-01-01'` default).
+ * - Always forces `verdict: 'tests-only'` and `authorizesMerge: false`.
  * @param {Record<string, any>} raw
- * @param {{ recordedAt?: string; expiresAt?: string | null }} [options]
+ * @param {{ recordedAt: string; expiresAt?: string | null; isolatedEnv?: boolean }} [options]
  */
-export function adaptLegacyVerificationResult(raw, {
-  recordedAt = '2026-01-01T00:00:00Z',
-  expiresAt = null,
-} = {}) {
+export function adaptLegacyVerificationResult(raw, options = {}) {
   requireObject(raw, 'legacyVerification');
-  const exitCode = Number.isInteger(raw.status) ? raw.status : (raw.exitCode ?? 1);
+  requireObject(options, 'options');
+  const { recordedAt, expiresAt = null, isolatedEnv } = options;
+
+  let exitCode;
+  if ('status' in raw && raw.status !== undefined && raw.status !== null) {
+    if (!Number.isInteger(raw.status) || raw.status < 0 || raw.status > 255) {
+      fail('INVALID_FORMAT', `status must be an integer exit code between 0 and 255 (got ${safeDisplay(raw.status)})`, 'status');
+    }
+    exitCode = raw.status;
+  } else if ('exitCode' in raw && raw.exitCode !== undefined && raw.exitCode !== null) {
+    if (!Number.isInteger(raw.exitCode) || raw.exitCode < 0 || raw.exitCode > 255) {
+      fail('INVALID_FORMAT', `exitCode must be an integer between 0 and 255 (got ${safeDisplay(raw.exitCode)})`, 'exitCode');
+    }
+    exitCode = raw.exitCode;
+  } else {
+    fail('MISSING_FIELD', 'status or exitCode is required', 'exitCode');
+  }
+
+  if (raw.ok !== undefined && raw.ok !== null) {
+    if (typeof raw.ok !== 'boolean') {
+      fail('INVALID_TYPE', 'ok must be a boolean when provided', 'ok');
+    }
+    if (raw.ok === true && exitCode !== 0) {
+      fail('INVALID_STATUS', `Contradictory ok=true with nonzero exitCode ${exitCode}`, 'ok');
+    }
+    if (raw.ok === false && exitCode === 0) {
+      fail('INVALID_STATUS', 'Contradictory ok=false with exitCode 0', 'ok');
+    }
+  }
+
   const derivedStatus = raw.resultStatus ?? (exitCode === 0 ? 'pass' : 'fail');
+  if (derivedStatus === 'fail' && exitCode === 0) {
+    fail('INVALID_STATUS', 'Contradictory resultStatus="fail" with exitCode 0', 'status');
+  }
+
+  const resolvedIsolated = raw.isolatedEnv !== undefined ? raw.isolatedEnv : isolatedEnv;
+  if (typeof resolvedIsolated !== 'boolean') {
+    fail('MISSING_FIELD', 'isolatedEnv must be explicitly supplied as a boolean', 'isolatedEnv');
+  }
+
+  const normalizedRecordedAt = normalizeIsoUtc(recordedAt, 'recordedAt', { allowOffset: true });
+  const normalizedExpiresAt = expiresAt === null || expiresAt === undefined
+    ? null
+    : normalizeIsoUtc(expiresAt, 'expiresAt', { allowOffset: true });
+
   return validateVerificationEvidence({
     schema: VERIFICATION_EVIDENCE_SCHEMA,
     version: CONTRACT_VERSION,
@@ -568,9 +784,9 @@ export function adaptLegacyVerificationResult(raw, {
     exitCode,
     verdict: 'tests-only',
     authorizesMerge: false,
-    isolatedEnv: raw.isolatedEnv ?? true,
-    recordedAt,
-    expiresAt,
+    isolatedEnv: resolvedIsolated,
+    recordedAt: normalizedRecordedAt,
+    expiresAt: normalizedExpiresAt,
   });
 }
 
@@ -596,9 +812,9 @@ export function formatSignalSubject(signal) {
     case 'ESCALATE':
       return `[REVIEW:ESCALATE] ${valid.summary}`;
     case 'SYNC_BUILDER':
-      return `[SYNC:DECIDE:BUILDER] ${valid.summary}`;
+      return `[SYNC:${valid.syncAction}:BUILDER] ${valid.summary}`;
     case 'SYNC_REVIEWER':
-      return `[SYNC:DECIDE:REVIEWER] ${valid.summary}`;
+      return `[SYNC:${valid.syncAction}:REVIEWER] ${valid.summary}`;
     default:
       fail('INVALID_STATUS', `Unsupported signal kind: ${valid.kind}`, 'kind');
   }
