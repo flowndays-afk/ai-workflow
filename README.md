@@ -2,7 +2,7 @@
 
 Cross-model AI collaboration workflow with Git-native work orders, independent peer review, and trusted local CI merge gates.
 
-> Status: **v0.1 migration in progress.** Steps 1–3 (config contract, policy engine, decoupled `core/handshake.sh`, generic `core/verify-local-ci.sh`, all 8 companion Node modules, leak guard, tests, and CI) are live.
+> Status: **v0.1 migration in progress.** Steps 1–4 (config contract, policy engine, decoupled `core/handshake.sh`, generic `core/verify-local-ci.sh`, all 8 companion Node modules, English core skills, generic dual lenses, optional polling-mode factories, leak guard, tests, and CI) are live.
 
 ## Why This Exists
 
@@ -29,6 +29,14 @@ When multiple AI coding clients (such as Claude Code, Codex, and Antigravity) co
 - [`core/sync-agent-skills.mjs`](core/sync-agent-skills.mjs) - single-source skill synchronizer generating ordinary-file mirrors and pointers without repository symlinks.
 - [`core/setup-labels.mjs`](core/setup-labels.mjs) - idempotent GitHub REST label initializer respecting configured dashboard labels.
 - [`core/order-dashboard.mjs`](core/order-dashboard.mjs) - transitional read-only GitHub pinned Issue dashboard and deduplicated alert notifier.
+
+## Skills Library (`skills/`)
+
+Canonical English skills registered in [`skills/registry.json`](skills/registry.json) (synced as ordinary files, never repository symlinks):
+
+- **Core Skills (`skills/core/`, 9 skills)**: `work-orders`, `work-planning`, `architecture-design`, `engineering-quality` (+ `references/delivery.md`), `implementation`, `independent-review`, `git-handshake` (+ 6 references: `builder`, `reviewer`, `dispatch`, `merge`, `signals`, `schedule`), `release-readiness`, and manual-only `decision-agent` (+ starter `references/rules.md`).
+- **Dual Review Lenses (`skills/lenses/`, 2 lenses)**: `lens-domain-compliance.md` and `lens-contract-regression.md` (mandatory for R3/CRITICAL and single-vendor self-reviews).
+- **Optional Factory Skills (`skills/factories/`, v0.1 polling mode)**: manual-only `builder-factory` and `review-factory` (with config-driven `scripts/scan.sh`, `scripts/watch.sh`, `references/child.md`, and `references/platforms.md`).
 
 ## Configuration Contract (`workflow.config.json` or `.collab/config.json`)
 
@@ -76,10 +84,10 @@ npm run verify
 ```
 
 This runs:
-1. `npm run syntax-check` (`sh -n` on core shell scripts and `node --check` on all `core/*.mjs` and `scripts/*.mjs`).
+1. `npm run syntax-check` (`sh -n` on core and factory shell scripts and `node --check` on all `core/*.mjs` and `scripts/*.mjs`).
 2. `npm run leak-check` (`scripts/leak-check.mjs`) - blocks symlinks, secret markers, private-project leftovers, and non-English CJK text.
 3. `npm run validate-examples` (`scripts/validate-examples.mjs`) - validates every starter configuration against the schema and verifies the non-removable protected path floor.
-4. `npm test` (`node --test 'tests/**/*.test.mjs'`) - runs unit, git-ref isolation, policy boundary, CLI, end-to-end handshake, and companion module tests.
+4. `npm test` (`node --test 'tests/**/*.test.mjs'`) - runs unit, git-ref isolation, policy boundary, CLI, end-to-end handshake, companion module, and skills library tests.
 
 ## v0.1 Migration Roadmap
 
@@ -88,7 +96,7 @@ This runs:
 | 1 | Foundation, config contract, `core/config-loader.mjs`, examples, leak guard, tests, CI | Complete |
 | 2 | Decouple core Git handshake engine (`core/handshake.sh`) and `core/verify-local-ci.sh` onto `core/config-loader.mjs` | Complete |
 | 3 | Parameterize Node companion scripts (`review-route`, `review-carryover`, `order-priority`, `decision-lookup`, `delivery-skills`, `sync-agent-skills`, `setup-labels`, `order-dashboard`), forward-compat schema, and R3 preauth hardening | Complete |
-| 4 | Publish English core and optional factory skills | Planned |
+| 4 | Publish English core skills (9), generic dual lenses (2), and optional polling-mode factory skills (2 + decoupled `scan.sh`/`watch.sh`) | Complete |
 | 5 | Add vendoring CLI (`init`, `sync`, `doctor`) and host repo templates | Planned |
 | 6 | Migrate isolated mock-repo integration test suite | Planned |
 | 7 | Expand quickstart guide, architecture docs, `CONTRIBUTING.md`, `SECURITY.md` | Planned |

@@ -1,0 +1,138 @@
+{
+  "schemaVersion": 1,
+  "singleSourceRoot": "skills",
+  "generatedTargets": [".agents/skills", ".claude/skills"],
+  "globalLinkTargets": {
+    "agents": "~/.agents/skills",
+    "claude": "~/.claude/skills"
+  },
+  "forbidRepoSymlinks": true,
+  "deprecatedSkills": [],
+  "requiredExecutableSources": [
+    "skills/factories/review-factory/scripts/scan.sh",
+    "skills/factories/review-factory/scripts/watch.sh"
+  ],
+  "skeletonRules": {
+    "requiredSections": [
+      "### Triggers & Boundaries",
+      "### Deterministic Verification Entrypoints",
+      "### Default Verdicts & Circuit Breakers",
+      "### Output & Rollback Contract"
+    ],
+    "factories": [
+      "skills/factories/builder-factory/SKILL.md",
+      "skills/factories/review-factory/SKILL.md"
+    ]
+  },
+  "lenses": [
+    {
+      "name": "lens-domain-compliance.md",
+      "source": "skills/lenses/lens-domain-compliance.md",
+      "syncTargets": [
+        ".agents/skills/independent-review/references/lens-domain-compliance.md",
+        ".claude/skills/independent-review/references/lens-domain-compliance.md"
+      ],
+      "maxLines": 30
+    },
+    {
+      "name": "lens-contract-regression.md",
+      "source": "skills/lenses/lens-contract-regression.md",
+      "syncTargets": [
+        ".agents/skills/independent-review/references/lens-contract-regression.md",
+        ".claude/skills/independent-review/references/lens-contract-regression.md"
+      ],
+      "maxLines": 30
+    }
+  ],
+  "skills": [
+    {
+      "name": "architecture-design",
+      "group": "core",
+      "source": "skills/core/architecture-design",
+      "manualOnly": false,
+      "mirrorTargets": [".agents/skills/architecture-design", ".claude/skills/architecture-design"],
+      "pointerTargets": []
+    },
+    {
+      "name": "decision-agent",
+      "group": "core",
+      "source": "skills/core/decision-agent",
+      "manualOnly": true,
+      "mirrorTargets": [".agents/skills/decision-agent", ".claude/skills/decision-agent"],
+      "pointerTargets": []
+    },
+    {
+      "name": "engineering-quality",
+      "group": "core",
+      "source": "skills/core/engineering-quality",
+      "manualOnly": false,
+      "mirrorTargets": [".agents/skills/engineering-quality", ".claude/skills/engineering-quality"],
+      "pointerTargets": []
+    },
+    {
+      "name": "git-handshake",
+      "group": "core",
+      "source": "skills/core/git-handshake",
+      "manualOnly": false,
+      "mirrorTargets": [".agents/skills/git-handshake", ".claude/skills/git-handshake"],
+      "pointerTargets": []
+    },
+    {
+      "name": "implementation",
+      "group": "core",
+      "source": "skills/core/implementation",
+      "manualOnly": false,
+      "mirrorTargets": [".agents/skills/implementation", ".claude/skills/implementation"],
+      "pointerTargets": []
+    },
+    {
+      "name": "independent-review",
+      "group": "core",
+      "source": "skills/core/independent-review",
+      "manualOnly": false,
+      "mirrorTargets": [".agents/skills/independent-review", ".claude/skills/independent-review"],
+      "pointerTargets": []
+    },
+    {
+      "name": "release-readiness",
+      "group": "core",
+      "source": "skills/core/release-readiness",
+      "manualOnly": false,
+      "mirrorTargets": [".agents/skills/release-readiness", ".claude/skills/release-readiness"],
+      "pointerTargets": []
+    },
+    {
+      "name": "work-orders",
+      "group": "core",
+      "source": "skills/core/work-orders",
+      "manualOnly": false,
+      "mirrorTargets": [".agents/skills/work-orders", ".claude/skills/work-orders"],
+      "pointerTargets": []
+    },
+    {
+      "name": "work-planning",
+      "group": "core",
+      "source": "skills/core/work-planning",
+      "manualOnly": false,
+      "mirrorTargets": [".agents/skills/work-planning", ".claude/skills/work-planning"],
+      "pointerTargets": []
+    },
+    {
+      "name": "builder-factory",
+      "group": "factories",
+      "source": "skills/factories/builder-factory",
+      "pointerSource": ".claude/skills/builder-factory",
+      "manualOnly": true,
+      "mirrorTargets": [".claude/skills/builder-factory"],
+      "pointerTargets": [".agents/skills/builder-factory/SKILL.md"]
+    },
+    {
+      "name": "review-factory",
+      "group": "factories",
+      "source": "skills/factories/review-factory",
+      "manualOnly": true,
+      "mirrorTargets": [".agents/skills/review-factory", ".claude/skills/review-factory"],
+      "pointerTargets": []
+    }
+  ]
+}
