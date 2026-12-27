@@ -254,3 +254,31 @@ test('syncAgentSkills validates mirrors, pointers, drift, symlinks, skeletons, m
   assert.equal(fs.readlinkSync(path.join(fakeHome, '.agents/skills/ui-audit')), extDir);
   assert.equal(fs.lstatSync(path.join(fakeHome, '.agents/skills/delivery-flow')).isSymbolicLink(), true);
 });
+
+test('syncAgentSkills invokes onBeforeWrite hook and rejects symlinked parent generatedTargets', (t) => {
+  const root = makeTempDir();
+  const movedAgents = makeTempDir('ai-wf-agents-');
+  t.after(() => {
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(movedAgents, { recursive: true, force: true });
+  });
+  buildSkillsFixture(root);
+
+  const backups = [];
+  const res = syncAgentSkills({ rootDir: root, onBeforeWrite: (rel) => backups.push(rel) });
+  assert.equal(res.ok, true);
+  assert.ok(backups.includes('.agents/skills/delivery-flow/SKILL.md'));
+  assert.equal(backups.length, res.wrote.length);
+
+  // Replace .agents with a symlink pointing outside root and confirm both sync and check fail without writing through it.
+  const agentsDir = path.join(root, '.agents');
+  fs.rmSync(agentsDir, { recursive: true });
+  fs.symlinkSync(movedAgents, agentsDir, 'dir');
+  const symSync = syncAgentSkills({ rootDir: root });
+  assert.equal(symSync.ok, false);
+  assert.ok(symSync.problems.some((p) => p.includes('.agents') && p.includes('symlink')));
+  assert.deepEqual(fs.readdirSync(movedAgents), []);
+  const symCheck = syncAgentSkills({ rootDir: root, check: true });
+  assert.equal(symCheck.ok, false);
+  assert.ok(symCheck.problems.some((p) => p.includes('.agents') && p.includes('symlink')));
+});

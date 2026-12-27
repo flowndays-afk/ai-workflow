@@ -22,7 +22,7 @@ import {
   mergeConfig,
   validateConfigObject,
 } from '../core/config-loader.mjs';
-import { syncAgentSkills } from '../core/sync-agent-skills.mjs';
+import { pointerContent, readFrontmatter, syncAgentSkills } from '../core/sync-agent-skills.mjs';
 
 const PACKAGE_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const LOCKFILE_RELPATH = '.collab/ai-workflow.lock.json';
@@ -983,6 +983,401 @@ function writeOrdinaryFile(rootDir, relPath, buf, executable = false) {
   return true;
 }
 
+function writeAtomicOrdinaryFile(rootDir, relPath, buf, executable = false) {
+  assertNoSymlinkAncestors(rootDir, relPath);
+  const abs = path.join(rootDir, relPath);
+  fs.mkdirSync(path.dirname(abs), { recursive: true });
+  const wantMode = executable ? 0o755 : 0o644;
+  if (fs.existsSync(abs)) {
+    const lst = fs.lstatSync(abs);
+    if (lst.isSymbolicLink()) {
+      throw new Error(`Refusing to overwrite symlink: ${relPath}`);
+    }
+    if (!lst.isFile()) {
+      throw new Error(`Refusing to overwrite non-regular file: ${relPath}`);
+    }
+    const cur = fs.readFileSync(abs);
+    const curExec = (lst.mode & 0o111) !== 0;
+    if (cur.equals(buf) && curExec === executable) {
+      return false;
+    }
+  }
+  const tmpPath = path.join(
+    path.dirname(abs),
+    `.${path.basename(abs)}.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`,
+  );
+  try {
+    fs.writeFileSync(tmpPath, buf);
+    fs.chmodSync(tmpPath, wantMode);
+    fs.renameSync(tmpPath, abs);
+  } catch (err) {
+    try { fs.unlinkSync(tmpPath); } catch { /* ignore cleanup error */ }
+    throw err;
+  }
+  return true;
+}
+
+function captureFileBackup(rootDir, relPath, backupMap, createdDirs) {
+  if (backupMap.has(relPath)) return;
+  const stat = lstatNoSymlinkAncestors(rootDir, relPath);
+  if (stat.state === 'exists' && stat.lst.isFile()) {
+    backupMap.set(relPath, {
+      relPath,
+      existed: true,
+      buf: fs.readFileSync(stat.abs),
+      mode: stat.lst.mode & 0o777,
+    });
+  } else if (stat.state === 'missing') {
+    backupMap.set(relPath, {
+      relPath,
+      existed: false,
+      buf: null,
+      mode: 0o644,
+    });
+    const parts = relPath.split('/').slice(0, -1);
+    let cur = '';
+    for (const part of parts) {
+      cur = cur ? `${cur}/${part}` : part;
+      if (!fs.existsSync(path.join(rootDir, cur))) {
+        createdDirs.add(cur);
+      }
+    }
+  }
+}
+
+function restoreFileBackups(rootDir, backupMap, createdDirs) {
+  const entries = Array.from(backupMap.values()).reverse();
+  for (const item of entries) {
+    const abs = path.join(rootDir, item.relPath);
+    try {
+      if (item.existed) {
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
+        fs.writeFileSync(abs, item.buf);
+        fs.chmodSync(abs, item.mode);
+      } else if (fs.existsSync(abs)) {
+        const lst = fs.lstatSync(abs);
+        if (!lst.isDirectory()) fs.unlinkSync(abs);
+      }
+    } catch {
+      // Best-effort rollback for remaining files.
+    }
+  }
+  const dirsDeepFirst = Array.from(createdDirs).sort((a, b) => b.split('/').length - a.split('/').length || b.localeCompare(a));
+  for (const relDir of dirsDeepFirst) {
+    try {
+      fs.rmdirSync(path.join(rootDir, relDir));
+    } catch {
+      // Never delete non-empty directories during rollback.
+    }
+  }
+}
+
+function planRetiredSkillCleanup({
+  rootDir,
+  existingLock,
+  sourceRegistry,
+  existingRegistry,
+  mergedRegistry,
+  sourceRoot,
+  newManagedSet,
+  newUserOwnedSet,
+  generatedTargets,
+}) {
+  const removeFileSet = new Set();
+  const pruneDirSet = new Set();
+  const conflicts = [];
+
+  if (!existingLock || !isPlainObject(existingLock.managedFiles)) {
+    return { removeFiles: [], pruneDirs: [], conflicts };
+  }
+
+  const prevManaged = existingLock.managedFiles;
+  const allSourceSkillNames = new Set((sourceRegistry.skills ?? []).map((s) => s.name));
+  const keptSkillNames = new Set((mergedRegistry.skills ?? []).map((s) => s.name));
+
+  // Build map of managed skills being retired (never includes custom host skills).
+  const retiredSkills = new Map();
+  const addRetiredSkill = (name, sourceDirs = [], mirrorDirs = [], pointerTargets = [], pointerSources = []) => {
+    if (!retiredSkills.has(name)) {
+      retiredSkills.set(name, {
+        sourceDirs: new Set(),
+        mirrorDirs: new Set(),
+        pointerTargets: new Set(),
+        pointerSources: new Set(),
+      });
+    }
+    const rec = retiredSkills.get(name);
+    for (const d of sourceDirs) {
+      if (typeof d === 'string' && d.trim()) rec.sourceDirs.add(d);
+    }
+    for (const d of mirrorDirs) {
+      if (typeof d === 'string' && d.trim()) rec.mirrorDirs.add(d);
+    }
+    for (const p of pointerTargets) {
+      if (typeof p === 'string' && p.trim()) rec.pointerTargets.add(p);
+    }
+    for (const ps of pointerSources) {
+      if (typeof ps === 'string' && ps.trim()) rec.pointerSources.add(ps);
+    }
+  };
+
+  for (const srcSkill of sourceRegistry.skills ?? []) {
+    if (!srcSkill || !srcSkill.name || keptSkillNames.has(srcSkill.name)) continue;
+    const remappedSource = remapSourcePrefix(srcSkill.source, sourceRoot);
+    const defaultMirrors = Array.isArray(srcSkill.mirrorTargets) ? srcSkill.mirrorTargets : [];
+    const defaultPointers = Array.isArray(srcSkill.pointerTargets) ? srcSkill.pointerTargets : [];
+    const remappedPointerSource = srcSkill.pointerSource
+      ? remapSourcePrefix(srcSkill.pointerSource, sourceRoot)
+      : remappedSource;
+    addRetiredSkill(srcSkill.name, [remappedSource], defaultMirrors, defaultPointers, [remappedPointerSource]);
+  }
+  if (Array.isArray(existingRegistry?.skills)) {
+    for (const prevSkill of existingRegistry.skills) {
+      if (!prevSkill || !prevSkill.name || !allSourceSkillNames.has(prevSkill.name) || keptSkillNames.has(prevSkill.name)) {
+        continue;
+      }
+      const prevPtrSrc = prevSkill.pointerSource || prevSkill.source;
+      addRetiredSkill(
+        prevSkill.name,
+        [prevSkill.source],
+        prevSkill.mirrorTargets ?? [],
+        prevSkill.pointerTargets ?? [],
+        [prevPtrSrc],
+      );
+    }
+  }
+
+  const retiredEntries = Object.entries(prevManaged)
+    .filter(([relPath]) => !newManagedSet.has(relPath) && !newUserOwnedSet.has(relPath));
+
+  if (retiredEntries.length === 0 && retiredSkills.size === 0) {
+    return { removeFiles: [], pruneDirs: [], conflicts };
+  }
+
+  // Validate every retired managed source entry and index it under its retired skill.
+  const expectedBySkill = new Map();
+  for (const name of retiredSkills.keys()) expectedBySkill.set(name, new Map());
+
+  for (const [relPath, meta] of retiredEntries) {
+    if (!isNormalizedSafeRelativePath(relPath)) {
+      conflicts.push(`Unsafe path in previous lockfile: ${relPath}`);
+      continue;
+    }
+    const validMeta = isPlainObject(meta)
+      && typeof meta.sha256 === 'string'
+      && SHA256_HEX_RE.test(meta.sha256)
+      && typeof meta.executable === 'boolean';
+    if (!validMeta) {
+      conflicts.push(`Cannot safely remove retired file without valid previous digest/mode: ${relPath}`);
+      continue;
+    }
+
+    for (const [skillName, info] of retiredSkills.entries()) {
+      for (const srcDir of info.sourceDirs) {
+        if (isNormalizedSafeRelativePath(srcDir) && relPath.startsWith(`${srcDir}/`)) {
+          const innerRel = relPath.slice(srcDir.length + 1);
+          expectedBySkill.get(skillName).set(innerRel, { relPath, meta });
+        }
+      }
+    }
+
+    const stat = lstatNoSymlinkAncestors(rootDir, relPath);
+    if (stat.state === 'symlink') {
+      conflicts.push(`Refusing to remove symlink or file under symlinked parent: ${relPath} (symlink: ${stat.path})`);
+      continue;
+    }
+    if (stat.state === 'not-directory') {
+      conflicts.push(`Refusing to remove unsafe retired path (parent not directory): ${stat.path}`);
+      continue;
+    }
+    if (stat.state === 'error') {
+      conflicts.push(`Unable to inspect retired file: ${relPath} (${stat.error})`);
+      continue;
+    }
+    if (stat.state === 'missing') continue;
+    if (!stat.lst.isFile()) {
+      conflicts.push(`Refusing to remove non-regular retired path: ${relPath}`);
+      continue;
+    }
+    const actualHash = sha256Buffer(fs.readFileSync(stat.abs));
+    const actualExec = (stat.lst.mode & 0o111) !== 0;
+    if (actualHash !== meta.sha256 || actualExec !== meta.executable) {
+      conflicts.push(`Refusing to remove modified managed file: ${relPath}`);
+      continue;
+    }
+    removeFileSet.add(relPath);
+  }
+
+  // Inspect retired skill source and mirror directories without following symlinks or deleting unowned files.
+  const inspectRetiredDir = (dirRel, expectedInnerMap, skillName) => {
+    if (!isNormalizedSafeRelativePath(dirRel)) {
+      conflicts.push(`Unsafe retired skill directory path for ${skillName}: ${String(dirRel)}`);
+      return;
+    }
+    const stat = lstatNoSymlinkAncestors(rootDir, dirRel);
+    if (stat.state === 'missing') return;
+    if (stat.state === 'symlink') {
+      conflicts.push(`Refusing to remove symlinked retired skill directory: ${dirRel} (symlink: ${stat.path})`);
+      return;
+    }
+    if (stat.state === 'not-directory') {
+      conflicts.push(`Retired skill parent path is not a directory: ${stat.path}`);
+      return;
+    }
+    if (stat.state === 'error') {
+      conflicts.push(`Unable to inspect retired skill directory: ${dirRel} (${stat.error})`);
+      return;
+    }
+    if (!stat.lst.isDirectory()) {
+      conflicts.push(`Retired skill path is not a directory: ${dirRel}`);
+      return;
+    }
+
+    const walk = (absDir) => {
+      for (const entry of fs.readdirSync(absDir)) {
+        const full = path.join(absDir, entry);
+        const rel = toPosix(path.relative(rootDir, full));
+        const lst = fs.lstatSync(full);
+        if (lst.isSymbolicLink()) {
+          conflicts.push(`Refusing to remove symlink in retired skill directory: ${rel}`);
+          continue;
+        }
+        if (lst.isDirectory()) {
+          pruneDirSet.add(rel);
+          walk(full);
+          continue;
+        }
+        if (!lst.isFile()) {
+          conflicts.push(`Refusing to remove non-regular entry in retired skill directory: ${rel}`);
+          continue;
+        }
+        const innerRel = rel.slice(dirRel.length + 1);
+        const expected = expectedInnerMap.get(innerRel);
+        if (!expected) {
+          conflicts.push(`Refusing to remove unowned file in retired skill directory: ${rel}`);
+          continue;
+        }
+        const actualHash = sha256Buffer(fs.readFileSync(full));
+        const actualExec = (lst.mode & 0o111) !== 0;
+        if (actualHash !== expected.meta.sha256 || actualExec !== expected.meta.executable) {
+          conflicts.push(`Refusing to remove modified retired skill file: ${rel}`);
+          continue;
+        }
+        removeFileSet.add(rel);
+      }
+    };
+    walk(stat.abs);
+    pruneDirSet.add(dirRel);
+    if (dirRel === `${sourceRoot}/factories/${skillName}`) {
+      pruneDirSet.add(`${sourceRoot}/factories`);
+    }
+  };
+
+  const inspectRetiredPointer = (ptrRel, expectedInnerMap, info, skillName) => {
+    if (!isNormalizedSafeRelativePath(ptrRel)) {
+      conflicts.push(`Unsafe retired pointer path for ${skillName}: ${String(ptrRel)}`);
+      return;
+    }
+    const folderRel = path.posix.dirname(ptrRel);
+    const expectedBase = path.posix.basename(ptrRel);
+    const folderStat = lstatNoSymlinkAncestors(rootDir, folderRel);
+    if (folderStat.state === 'missing') return;
+    if (folderStat.state === 'symlink') {
+      conflicts.push(`Refusing to remove symlinked retired pointer directory: ${folderRel} (symlink: ${folderStat.path})`);
+      return;
+    }
+    if (folderStat.state === 'not-directory') {
+      conflicts.push(`Retired pointer parent path is not a directory: ${folderStat.path}`);
+      return;
+    }
+    if (folderStat.state === 'error') {
+      conflicts.push(`Unable to inspect retired pointer directory: ${folderRel} (${folderStat.error})`);
+      return;
+    }
+    if (!folderStat.lst.isDirectory()) {
+      conflicts.push(`Retired pointer folder is not a directory: ${folderRel}`);
+      return;
+    }
+
+    // Build acceptable pointer byte buffers from the proven-unchanged SKILL.md frontmatter.
+    let expectedPtrBufs = null;
+    const skillMdRec = expectedInnerMap.get('SKILL.md');
+    if (skillMdRec) {
+      const skillMdStat = lstatNoSymlinkAncestors(rootDir, skillMdRec.relPath);
+      if (skillMdStat.state === 'exists' && skillMdStat.lst.isFile()) {
+        const srcBuf = fs.readFileSync(skillMdStat.abs);
+        if (sha256Buffer(srcBuf) === skillMdRec.meta.sha256) {
+          try {
+            const fm = readFrontmatter(skillMdStat.abs);
+            expectedPtrBufs = Array.from(info.pointerSources)
+              .map((targetDir) => Buffer.from(pointerContent(targetDir, fm), 'utf8'));
+          } catch {
+            expectedPtrBufs = null;
+          }
+        }
+      }
+    }
+
+    const walkPtrDir = (absDir) => {
+      for (const entry of fs.readdirSync(absDir)) {
+        const full = path.join(absDir, entry);
+        const rel = toPosix(path.relative(rootDir, full));
+        const lst = fs.lstatSync(full);
+        if (lst.isSymbolicLink()) {
+          conflicts.push(`Refusing to remove symlink in retired skill directory: ${rel}`);
+          continue;
+        }
+        if (lst.isDirectory()) {
+          pruneDirSet.add(rel);
+          walkPtrDir(full);
+          continue;
+        }
+        if (!lst.isFile()) {
+          conflicts.push(`Refusing to remove non-regular entry in retired skill directory: ${rel}`);
+          continue;
+        }
+        if (rel !== ptrRel || path.posix.basename(rel) !== expectedBase) {
+          conflicts.push(`Refusing to remove unowned file in retired skill directory: ${rel}`);
+          continue;
+        }
+        if (!expectedPtrBufs || expectedPtrBufs.length === 0) {
+          conflicts.push(`Cannot safely prove retired pointer file is unchanged: ${rel}`);
+          continue;
+        }
+        const actualBuf = fs.readFileSync(full);
+        const actualExec = (lst.mode & 0o111) !== 0;
+        const matches = !actualExec && expectedPtrBufs.some((buf) => actualBuf.equals(buf));
+        if (!matches) {
+          conflicts.push(`Refusing to remove modified retired pointer file: ${rel}`);
+          continue;
+        }
+        removeFileSet.add(rel);
+      }
+    };
+    walkPtrDir(folderStat.abs);
+    pruneDirSet.add(folderRel);
+  };
+
+  for (const [skillName, info] of retiredSkills.entries()) {
+    const expectedInnerMap = expectedBySkill.get(skillName) ?? new Map();
+    for (const srcDir of info.sourceDirs) {
+      inspectRetiredDir(srcDir, expectedInnerMap, skillName);
+    }
+    for (const mirrorDir of info.mirrorDirs) {
+      inspectRetiredDir(mirrorDir, expectedInnerMap, skillName);
+    }
+    for (const ptrRel of info.pointerTargets) {
+      inspectRetiredPointer(ptrRel, expectedInnerMap, info, skillName);
+    }
+  }
+
+  return {
+    removeFiles: Array.from(removeFileSet).sort(),
+    pruneDirs: Array.from(pruneDirSet).sort((a, b) => b.split('/').length - a.split('/').length || b.localeCompare(a)),
+    conflicts: Array.from(new Set(conflicts)),
+  };
+}
+
 /**
  * Vendor ordinary-file scripts, skills, mirrors, and lockfile into a host repository (or verify in check mode).
  */
@@ -1086,79 +1481,224 @@ export function syncRepo({
       };
     }
 
-    // Write managed ordinary files.
-    for (const entry of entries) {
-      if (writeOrdinaryFile(rootDir, entry.destRel, entry.buf, entry.executable)) {
-        wrote.push(entry.destRel);
-      }
+    // Preflight lockfile & registry before modifying any files.
+    const removed = [];
+    const conflicts = [];
+    if (lockState.state === 'symlink' || lockState.state === 'not-file' || lockState.state === 'error') {
+      conflicts.push(lockState.detail);
     }
 
-    // Write user-owned starter decision-agent rules only if missing or --force.
-    if (rulesEntry) {
-      const rulesAbs = path.join(rootDir, rulesEntry.destRel);
-      assertNoSymlinkAncestors(rootDir, rulesEntry.destRel);
-      if (!fs.existsSync(rulesAbs) || force) {
-        if (writeOrdinaryFile(rootDir, rulesEntry.destRel, rulesEntry.buf, rulesEntry.executable)) {
-          wrote.push(rulesEntry.destRel);
-        }
-      } else {
-        preserved.push(rulesEntry.destRel);
-      }
-    }
-
-    // Build and write host registry.json preserving custom host entries (e.g., domains/*).
     const sourceRegPath = path.join(sourceDir, 'skills', 'registry.json');
     const sourceRegistry = JSON.parse(fs.readFileSync(sourceRegPath, 'utf8'));
     const hostRegRel = `${sourceRoot}/registry.json`;
-    const hostRegAbs = path.join(rootDir, hostRegRel);
     let existingRegistry = null;
-    if (fs.existsSync(hostRegAbs)) {
-      const lst = fs.lstatSync(hostRegAbs);
-      if (lst.isSymbolicLink()) {
-        throw new Error(`Refusing to overwrite symlink: ${hostRegRel}`);
+    const hostRegStat = lstatNoSymlinkAncestors(rootDir, hostRegRel);
+    if (hostRegStat.state === 'symlink') {
+      conflicts.push(`Refusing to overwrite symlink: ${hostRegRel} (symlink: ${hostRegStat.path})`);
+    } else if (hostRegStat.state === 'not-directory') {
+      conflicts.push(`Registry parent path is not a directory: ${hostRegStat.path}`);
+    } else if (hostRegStat.state === 'error') {
+      conflicts.push(`Unable to inspect registry ${hostRegRel}: ${hostRegStat.error}`);
+    } else if (hostRegStat.state === 'exists') {
+      if (!hostRegStat.lst.isFile()) {
+        conflicts.push(`Registry path is not a regular file: ${hostRegRel}`);
+      } else {
+        try {
+          existingRegistry = JSON.parse(fs.readFileSync(hostRegStat.abs, 'utf8'));
+        } catch (err) {
+          conflicts.push(`Invalid JSON in host registry ${hostRegRel}: ${err?.message || String(err)}`);
+        }
       }
-      existingRegistry = JSON.parse(fs.readFileSync(hostRegAbs, 'utf8'));
     }
+
+    for (const entry of entries) {
+      const st = lstatNoSymlinkAncestors(rootDir, entry.destRel);
+      if (st.state === 'symlink') {
+        conflicts.push(`Refusing to traverse or overwrite symlink: ${st.path}`);
+      } else if (st.state === 'not-directory') {
+        conflicts.push(`Target parent path is not a directory: ${st.path}`);
+      } else if (st.state === 'exists' && !st.lst.isFile()) {
+        conflicts.push(`Target path is not a regular file: ${entry.destRel}`);
+      }
+    }
+    if (rulesEntry) {
+      const st = lstatNoSymlinkAncestors(rootDir, rulesEntry.destRel);
+      if (st.state === 'symlink') {
+        conflicts.push(`Refusing to traverse or overwrite symlink: ${st.path}`);
+      }
+    }
+
+    const generatedTargets = Array.isArray(existingRegistry?.generatedTargets) && existingRegistry.generatedTargets.length > 0
+      ? existingRegistry.generatedTargets
+      : (Array.isArray(config.skills.generatedTargets) && config.skills.generatedTargets.length > 0
+        ? config.skills.generatedTargets
+        : ['.agents/skills', '.claude/skills']);
+    for (const targetDir of generatedTargets) {
+      const st = lstatNoSymlinkAncestors(rootDir, targetDir);
+      if (st.state === 'symlink') {
+        conflicts.push(`Refusing to traverse symlinked generated target: ${st.path}`);
+      }
+    }
+
     const mergedRegistry = transformRegistry({
       sourceRegistry,
       existingRegistry,
       sourceRoot,
       includeFactories,
     });
-    const regBuf = Buffer.from(`${JSON.stringify(mergedRegistry, null, 2)}\n`, 'utf8');
-    if (writeOrdinaryFile(rootDir, hostRegRel, regBuf, false)) {
-      wrote.push(hostRegRel);
-    }
 
-    // Sync ordinary-file skill mirrors (.agents/skills, .claude/skills).
-    const skillRes = syncAgentSkills({ rootDir, configPath, check: false });
-    wrote.push(...skillRes.wrote);
-    if (!skillRes.ok) {
-      problems.push(...skillRes.problems);
-    }
+    const newManagedSet = new Set(entries.map((e) => e.destRel));
+    const newUserOwnedSet = new Set(userOwned);
+    const cleanupPlan = planRetiredSkillCleanup({
+      rootDir,
+      existingLock,
+      sourceRegistry,
+      existingRegistry,
+      mergedRegistry,
+      sourceRoot,
+      newManagedSet,
+      newUserOwnedSet,
+      generatedTargets,
+    });
+    conflicts.push(...cleanupPlan.conflicts);
 
-    // Write lockfile (records managed files only; userOwned & registry.json remain editable).
-    const managedFiles = {};
-    for (const entry of entries) {
-      managedFiles[entry.destRel] = {
-        sha256: entry.sha256,
-        executable: entry.executable,
+    if (conflicts.length > 0) {
+      const uniqueConflicts = Array.from(new Set(conflicts));
+      return {
+        ok: false,
+        mode: 'sync',
+        sourceRoot,
+        includeFactories,
+        sourceCommit,
+        pin: resolvedPin,
+        lockfile: LOCKFILE_RELPATH,
+        wrote: [],
+        removed: [],
+        preserved,
+        conflicts: uniqueConflicts,
+        problems: uniqueConflicts,
       };
     }
-    const lockData = {
-      schemaVersion: 1,
-      packageVersion: readPackageVersion(sourceDir),
-      sourceCommit,
-      pin: resolvedPin,
-      includeFactories,
-      sourceRoot,
-      scriptsDir: SCRIPTS_DIR_RELPATH,
-      userOwned,
-      managedFiles,
-    };
-    const lockBuf = Buffer.from(`${JSON.stringify(lockData, null, 2)}\n`, 'utf8');
-    if (writeOrdinaryFile(rootDir, LOCKFILE_RELPATH, lockBuf, false)) {
-      wrote.push(LOCKFILE_RELPATH);
+
+    const backupMap = new Map();
+    const createdDirs = new Set();
+    let rolledBack = false;
+    try {
+      // Write managed ordinary files.
+      for (const entry of entries) {
+        const st = lstatNoSymlinkAncestors(rootDir, entry.destRel);
+        let needsWrite = st.state !== 'exists';
+        if (st.state === 'exists' && st.lst.isFile()) {
+          const cur = fs.readFileSync(st.abs);
+          const curExec = (st.lst.mode & 0o111) !== 0;
+          needsWrite = !cur.equals(entry.buf) || curExec !== entry.executable;
+        }
+        if (needsWrite) {
+          captureFileBackup(rootDir, entry.destRel, backupMap, createdDirs);
+          if (writeOrdinaryFile(rootDir, entry.destRel, entry.buf, entry.executable)) {
+            wrote.push(entry.destRel);
+          }
+        }
+      }
+
+      // Write user-owned starter decision-agent rules only if missing or --force.
+      if (rulesEntry) {
+        const rulesAbs = path.join(rootDir, rulesEntry.destRel);
+        assertNoSymlinkAncestors(rootDir, rulesEntry.destRel);
+        if (!fs.existsSync(rulesAbs) || force) {
+          captureFileBackup(rootDir, rulesEntry.destRel, backupMap, createdDirs);
+          if (writeOrdinaryFile(rootDir, rulesEntry.destRel, rulesEntry.buf, rulesEntry.executable)) {
+            wrote.push(rulesEntry.destRel);
+          }
+        } else {
+          preserved.push(rulesEntry.destRel);
+        }
+      }
+
+      // Remove only proven unchanged retired managed files (never recursive deletion).
+      for (const relPath of cleanupPlan.removeFiles) {
+        const st = lstatNoSymlinkAncestors(rootDir, relPath);
+        if (st.state === 'exists' && st.lst.isFile()) {
+          captureFileBackup(rootDir, relPath, backupMap, createdDirs);
+          fs.unlinkSync(st.abs);
+          removed.push(relPath);
+        }
+      }
+      for (const relDir of cleanupPlan.pruneDirs) {
+        try {
+          fs.rmdirSync(path.join(rootDir, relDir));
+        } catch {
+          // Keep any directory that is already gone or not strictly empty.
+        }
+      }
+
+      // Write updated host registry.json preserving custom host entries (e.g., domains/*).
+      const regBuf = Buffer.from(`${JSON.stringify(mergedRegistry, null, 2)}\n`, 'utf8');
+      const regNeedsWrite = hostRegStat.state !== 'exists'
+        || !fs.readFileSync(hostRegStat.abs).equals(regBuf)
+        || ((hostRegStat.lst.mode & 0o111) !== 0);
+      if (regNeedsWrite) {
+        captureFileBackup(rootDir, hostRegRel, backupMap, createdDirs);
+        if (writeOrdinaryFile(rootDir, hostRegRel, regBuf, false)) {
+          wrote.push(hostRegRel);
+        }
+      }
+
+      // Sync ordinary-file skill mirrors (.agents/skills, .claude/skills).
+      const skillRes = syncAgentSkills({
+        rootDir,
+        configPath,
+        check: false,
+        onBeforeWrite: (relPath) => captureFileBackup(rootDir, relPath, backupMap, createdDirs),
+      });
+      if (!skillRes.ok) {
+        problems.push(...skillRes.problems);
+        restoreFileBackups(rootDir, backupMap, createdDirs);
+        rolledBack = true;
+        return {
+          ok: false,
+          mode: 'sync',
+          sourceRoot,
+          includeFactories,
+          sourceCommit,
+          pin: resolvedPin,
+          lockfile: LOCKFILE_RELPATH,
+          wrote: [],
+          removed: [],
+          preserved,
+          conflicts: [],
+          rolledBack,
+          problems,
+        };
+      }
+      wrote.push(...skillRes.wrote);
+
+      // Publish lockfile atomically ONLY after sync succeeds.
+      const managedFiles = {};
+      for (const entry of entries) {
+        managedFiles[entry.destRel] = {
+          sha256: entry.sha256,
+          executable: entry.executable,
+        };
+      }
+      const lockData = {
+        schemaVersion: 1,
+        packageVersion: readPackageVersion(sourceDir),
+        sourceCommit,
+        pin: resolvedPin,
+        includeFactories,
+        sourceRoot,
+        scriptsDir: SCRIPTS_DIR_RELPATH,
+        userOwned,
+        managedFiles,
+      };
+      const lockBuf = Buffer.from(`${JSON.stringify(lockData, null, 2)}\n`, 'utf8');
+      if (writeAtomicOrdinaryFile(rootDir, LOCKFILE_RELPATH, lockBuf, false)) {
+        wrote.push(LOCKFILE_RELPATH);
+      }
+    } catch (err) {
+      restoreFileBackups(rootDir, backupMap, createdDirs);
+      throw err;
     }
 
     return {
@@ -1170,7 +1710,9 @@ export function syncRepo({
       pin: resolvedPin,
       lockfile: LOCKFILE_RELPATH,
       wrote,
+      removed,
       preserved,
+      conflicts: [],
       problems,
     };
   } finally {

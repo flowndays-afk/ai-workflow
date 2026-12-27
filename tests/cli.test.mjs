@@ -1207,3 +1207,179 @@ test('cli sync --check ignores enclosing GIT_DIR hook env vars for both unpinned
   assert.equal(pinnedCheck.status, 0, pinnedCheck.stderr || pinnedCheck.stdout);
   assert.match(pinnedCheck.stdout, /^SYNC_OK$/m);
 });
+
+for (const objectFormat of ['sha1', 'sha256']) {
+  test(`cli init --with-factories, sync --no-factories, check, re-enable, and check round-trip on ${objectFormat}`, (t) => {
+    const tmpBase = makeTempDir(`aiwf-factory-rt-${objectFormat}-`);
+    t.after(() => fs.rmSync(tmpBase, { recursive: true, force: true }));
+
+    const hostDir = path.join(tmpBase, 'host');
+    fs.mkdirSync(hostDir, { recursive: true });
+    initGitRepo(hostDir, objectFormat);
+
+    // 1. init --with-factories
+    assert.equal(runCli(['init', '--cwd', hostDir, '--with-factories']).status, 0);
+    assert.equal(runCli(['sync', '--cwd', hostDir, '--check']).status, 0);
+    assert.equal(runCli(['doctor', '--cwd', hostDir]).status, 0);
+    const factoryPaths = [
+      'ops/agent-skills/factories/builder-factory/SKILL.md',
+      'ops/agent-skills/factories/review-factory/SKILL.md',
+      'ops/agent-skills/factories/review-factory/scripts/scan.sh',
+      '.agents/skills/builder-factory/SKILL.md',
+      '.agents/skills/review-factory/scripts/scan.sh',
+      '.claude/skills/builder-factory/SKILL.md',
+      '.claude/skills/review-factory/scripts/scan.sh',
+    ];
+    for (const rel of factoryPaths) assert.equal(fs.existsSync(path.join(hostDir, rel)), true, rel);
+
+    // 2. sync --no-factories removes managed factories from source, both mirrors, registry, and lock.
+    const disableRes = runCli(['sync', '--cwd', hostDir, '--no-factories', '--json']);
+    assert.equal(disableRes.status, 0, disableRes.stderr || disableRes.stdout);
+    const disableJson = JSON.parse(disableRes.stdout);
+    assert.equal(disableJson.ok, true);
+    assert.equal(disableJson.includeFactories, false);
+    assert.ok(disableJson.removed.includes('ops/agent-skills/factories/review-factory/scripts/scan.sh'));
+    assert.ok(disableJson.removed.includes('.agents/skills/builder-factory/SKILL.md'));
+    assert.ok(disableJson.removed.includes('.claude/skills/review-factory/scripts/scan.sh'));
+    for (const rel of factoryPaths) assert.equal(fs.existsSync(path.join(hostDir, rel)), false, `${rel} should be removed`);
+    assert.equal(fs.existsSync(path.join(hostDir, 'ops/agent-skills/factories')), false);
+    const regAfterDisable = JSON.parse(fs.readFileSync(path.join(hostDir, 'ops/agent-skills/registry.json'), 'utf8'));
+    assert.equal(regAfterDisable.skills.some((s) => s.name === 'builder-factory' || s.name === 'review-factory'), false);
+    assert.equal(runCli(['sync', '--cwd', hostDir, '--check']).status, 0);
+    assert.equal(runCli(['doctor', '--cwd', hostDir]).status, 0);
+
+    // 3. Re-enable with sync --with-factories and verify again.
+    const enableRes = runCli(['sync', '--cwd', hostDir, '--with-factories', '--json']);
+    assert.equal(enableRes.status, 0, enableRes.stderr || enableRes.stdout);
+    for (const rel of factoryPaths) assert.equal(fs.existsSync(path.join(hostDir, rel)), true, `${rel} should be restored`);
+    const regAfterEnable = JSON.parse(fs.readFileSync(path.join(hostDir, 'ops/agent-skills/registry.json'), 'utf8'));
+    assert.equal(regAfterEnable.skills.some((s) => s.name === 'builder-factory'), true);
+    assert.equal(regAfterEnable.skills.some((s) => s.name === 'review-factory'), true);
+    assert.equal(runCli(['sync', '--cwd', hostDir, '--check']).status, 0);
+    assert.equal(runCli(['doctor', '--cwd', hostDir]).status, 0);
+  });
+}
+
+test('cli sync --no-factories preserves modified mirrors, unowned files, custom skills, rejects symlinks, and rolls back on mid-sync failure', (t) => {
+  const tmpBase = makeTempDir('aiwf-factory-safe-');
+  t.after(() => fs.rmSync(tmpBase, { recursive: true, force: true }));
+
+  const hostDir = path.join(tmpBase, 'host');
+  fs.mkdirSync(hostDir, { recursive: true });
+  initGitRepo(hostDir, 'sha1');
+  assert.equal(runCli(['init', '--cwd', hostDir, '--with-factories']).status, 0);
+
+  const lockPath = path.join(hostDir, '.collab/ai-workflow.lock.json');
+  const regPath = path.join(hostDir, 'ops/agent-skills/registry.json');
+  const origLock = fs.readFileSync(lockPath, 'utf8');
+  const origReg = fs.readFileSync(regPath, 'utf8');
+
+  // 1. Modified mirror (.claude/skills/review-factory/scripts/scan.sh) blocks sync --no-factories and preserves local edit, registry, and lock.
+  const scanMirror = path.join(hostDir, '.claude/skills/review-factory/scripts/scan.sh');
+  const origScan = fs.readFileSync(scanMirror);
+  const modifiedScan = Buffer.concat([origScan, Buffer.from('\n# local mirror edit\n')]);
+  fs.writeFileSync(scanMirror, modifiedScan);
+  const modMirrorRes = runCli(['sync', '--cwd', hostDir, '--no-factories', '--json']);
+  assert.equal(modMirrorRes.status, 1);
+  assert.match(JSON.parse(modMirrorRes.stdout).conflicts.join('\n'), /modified retired skill file.*\.claude\/skills\/review-factory\/scripts\/scan\.sh/);
+  assert.equal(fs.readFileSync(scanMirror).equals(modifiedScan), true);
+  assert.equal(fs.readFileSync(lockPath, 'utf8'), origLock);
+  assert.equal(fs.readFileSync(regPath, 'utf8'), origReg);
+  fs.writeFileSync(scanMirror, origScan);
+  fs.chmodSync(scanMirror, 0o755);
+
+  // 1b. Modified pointer (.agents/skills/builder-factory/SKILL.md) also blocks sync --no-factories.
+  const ptrFile = path.join(hostDir, '.agents/skills/builder-factory/SKILL.md');
+  const origPtr = fs.readFileSync(ptrFile, 'utf8');
+  fs.appendFileSync(ptrFile, '\n<!-- local pointer edit -->\n');
+  const modPtrRes = runCli(['sync', '--cwd', hostDir, '--no-factories', '--json']);
+  assert.equal(modPtrRes.status, 1);
+  assert.match(JSON.parse(modPtrRes.stdout).conflicts.join('\n'), /modified retired pointer file.*\.agents\/skills\/builder-factory\/SKILL\.md/);
+  assert.equal(fs.readFileSync(ptrFile, 'utf8'), `${origPtr}\n<!-- local pointer edit -->\n`);
+  assert.equal(fs.readFileSync(lockPath, 'utf8'), origLock);
+  assert.equal(fs.readFileSync(regPath, 'utf8'), origReg);
+  fs.writeFileSync(ptrFile, origPtr);
+
+  // 2. Modified source file also blocks sync --no-factories without changing lock/registry.
+  const srcSkill = path.join(hostDir, 'ops/agent-skills/factories/review-factory/SKILL.md');
+  const origSrcSkill = fs.readFileSync(srcSkill);
+  fs.appendFileSync(srcSkill, '\n<!-- local edit -->\n');
+  const modSrcRes = runCli(['sync', '--cwd', hostDir, '--no-factories', '--json']);
+  assert.equal(modSrcRes.status, 1);
+  assert.match(JSON.parse(modSrcRes.stdout).conflicts.join('\n'), /modified managed file.*ops\/agent-skills\/factories\/review-factory\/SKILL\.md/);
+  assert.equal(fs.readFileSync(lockPath, 'utf8'), origLock);
+  assert.equal(fs.readFileSync(regPath, 'utf8'), origReg);
+  fs.writeFileSync(srcSkill, origSrcSkill);
+
+  // 3. Unrelated/unowned file under retired skill (source and mirrors) blocks sync without recursive deletion.
+  for (const extraRel of [
+    'ops/agent-skills/factories/review-factory/notes.md',
+    '.agents/skills/review-factory/notes.md',
+    '.claude/skills/builder-factory/notes.md',
+  ]) {
+    const extraAbs = path.join(hostDir, extraRel);
+    fs.writeFileSync(extraAbs, 'keep me\n');
+    const unownedRes = runCli(['sync', '--cwd', hostDir, '--no-factories', '--json']);
+    assert.equal(unownedRes.status, 1);
+    assert.match(JSON.parse(unownedRes.stdout).conflicts.join('\n'), new RegExp(`unowned file.*${extraRel.replaceAll('.', '\\.')}`));
+    assert.equal(fs.readFileSync(extraAbs, 'utf8'), 'keep me\n');
+    assert.equal(fs.readFileSync(lockPath, 'utf8'), origLock);
+    assert.equal(fs.readFileSync(regPath, 'utf8'), origReg);
+    fs.unlinkSync(extraAbs);
+  }
+
+  // 4. Symlink inside retired skill directory blocks sync without modifying lock or registry.
+  const badSym = path.join(hostDir, '.claude/skills/review-factory/bad-link');
+  fs.symlinkSync(path.join(hostDir, 'README.md'), badSym);
+  const symRes = runCli(['sync', '--cwd', hostDir, '--no-factories', '--json']);
+  assert.equal(symRes.status, 1);
+  assert.match(JSON.parse(symRes.stdout).conflicts.join('\n'), /symlink in retired skill directory/);
+  assert.equal(fs.lstatSync(badSym).isSymbolicLink(), true);
+  assert.equal(fs.readFileSync(lockPath, 'utf8'), origLock);
+  assert.equal(fs.readFileSync(regPath, 'utf8'), origReg);
+  fs.unlinkSync(badSym);
+
+  // 5. Mid-sync failure (unregistered dir triggers syncAgentSkills failure AFTER retired files are removed and registry written)
+  //    rolls back all removed/updated files and preserves the previous lockfile; retry succeeds after cleanup.
+  const rogueDir = path.join(hostDir, 'ops/agent-skills/core/rogue-temp');
+  fs.mkdirSync(rogueDir, { recursive: true });
+  const midFailRes = runCli(['sync', '--cwd', hostDir, '--no-factories', '--json']);
+  assert.equal(midFailRes.status, 1);
+  const midFailJson = JSON.parse(midFailRes.stdout);
+  assert.equal(midFailJson.rolledBack, true);
+  assert.equal(fs.existsSync(path.join(hostDir, 'ops/agent-skills/factories/review-factory/scripts/scan.sh')), true);
+  assert.equal(fs.existsSync(path.join(hostDir, '.agents/skills/builder-factory/SKILL.md')), true);
+  assert.equal(fs.existsSync(path.join(hostDir, '.claude/skills/review-factory/scripts/scan.sh')), true);
+  assert.equal(fs.readFileSync(lockPath, 'utf8'), origLock);
+  assert.equal(fs.readFileSync(regPath, 'utf8'), origReg);
+  assert.equal(runCli(['sync', '--cwd', hostDir, '--check']).status, 1); // rogueDir still present
+  fs.rmSync(rogueDir, { recursive: true });
+  assert.equal(runCli(['sync', '--cwd', hostDir, '--check']).status, 0);
+
+  // 6. Custom host skill under factories/ survives sync --no-factories and retry succeeds cleanly.
+  const customDir = path.join(hostDir, 'ops/agent-skills/factories/custom-fac');
+  fs.mkdirSync(customDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(customDir, 'SKILL.md'),
+    '---\nname: custom-fac\ndescription: Host custom factory\n---\n\n# Custom\n',
+  );
+  const regWithCustom = JSON.parse(fs.readFileSync(regPath, 'utf8'));
+  regWithCustom.skills.push({
+    name: 'custom-fac',
+    group: 'custom',
+    source: 'ops/agent-skills/factories/custom-fac',
+    manualOnly: false,
+    mirrorTargets: ['.agents/skills/custom-fac', '.claude/skills/custom-fac'],
+    pointerTargets: [],
+  });
+  fs.writeFileSync(regPath, `${JSON.stringify(regWithCustom, null, 2)}\n`);
+  assert.equal(runCli(['sync', '--cwd', hostDir, '--with-factories']).status, 0);
+  const retryDisable = runCli(['sync', '--cwd', hostDir, '--no-factories', '--json']);
+  assert.equal(retryDisable.status, 0, retryDisable.stderr || retryDisable.stdout);
+  assert.equal(fs.existsSync(path.join(hostDir, 'ops/agent-skills/factories/review-factory')), false);
+  assert.equal(fs.existsSync(path.join(hostDir, 'ops/agent-skills/factories/custom-fac/SKILL.md')), true);
+  assert.equal(fs.existsSync(path.join(hostDir, '.agents/skills/custom-fac/SKILL.md')), true);
+  assert.equal(fs.existsSync(path.join(hostDir, '.claude/skills/custom-fac/SKILL.md')), true);
+  assert.equal(runCli(['sync', '--cwd', hostDir, '--check']).status, 0);
+  assert.equal(runCli(['doctor', '--cwd', hostDir]).status, 0);
+});
