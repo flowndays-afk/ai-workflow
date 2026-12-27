@@ -2,7 +2,7 @@
 
 Cross-model AI collaboration workflow with Git-native work orders, independent peer review, and trusted local CI merge gates. Zero external runtime dependencies (Node.js 20+ and POSIX `sh`).
 
-> Status: **`v0.1` release preparation.** Steps 1–7 are complete and verified on both SHA-1 and SHA-256 Git repositories.
+> Status: **`v0.1.0` — Initial public release.** All 8 migration steps are complete and verified on both SHA-1 and SHA-256 Git repositories.
 
 ## Why This Exists
 
@@ -135,7 +135,7 @@ This runs:
 | 5 | Add vendoring CLI (`init`, `sync`, `doctor`) and host repo templates | Complete |
 | 6 | Add parallel topic-split governance integration test suites | Complete |
 | 7 | Expand quickstart guide, architecture & security docs, autonomous roadmap, `CONTRIBUTING.md`, `SECURITY.md` | Complete |
-| 8 | Final audit, compatibility dry-runs, and `v0.1.0` release | In progress |
+| 8 | Final audit, compatibility dry-runs, and `v0.1.0` release | Complete |
 
 ## License
 
