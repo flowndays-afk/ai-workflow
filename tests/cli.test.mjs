@@ -1306,7 +1306,7 @@ test('cli sync --no-factories preserves modified mirrors, unowned files, custom 
   fs.appendFileSync(srcSkill, '\n<!-- local edit -->\n');
   const modSrcRes = runCli(['sync', '--cwd', hostDir, '--no-factories', '--json']);
   assert.equal(modSrcRes.status, 1);
-  assert.match(JSON.parse(modSrcRes.stdout).conflicts.join('\n'), /modified managed file.*ops\/agent-skills\/factories\/review-factory\/SKILL\.md/);
+  assert.match(JSON.parse(modSrcRes.stdout).conflicts.join('\n'), /modified retired skill file.*ops\/agent-skills\/factories\/review-factory\/SKILL\.md/);
   assert.equal(fs.readFileSync(lockPath, 'utf8'), origLock);
   assert.equal(fs.readFileSync(regPath, 'utf8'), origReg);
   fs.writeFileSync(srcSkill, origSrcSkill);
@@ -1382,4 +1382,171 @@ test('cli sync --no-factories preserves modified mirrors, unowned files, custom 
   assert.equal(fs.existsSync(path.join(hostDir, '.claude/skills/custom-fac/SKILL.md')), true);
   assert.equal(runCli(['sync', '--cwd', hostDir, '--check']).status, 0);
   assert.equal(runCli(['doctor', '--cwd', hostDir]).status, 0);
+});
+
+test('cli upgrade preserves dropped non-factory files, skills, and lenses ([4-F1]) and ignores foreign lock entries ([4-F2])', (t) => {
+  const tmpBase = makeTempDir('aiwf-order4-f1-f2-');
+  t.after(() => fs.rmSync(tmpBase, { recursive: true, force: true }));
+
+  // [4-F1] Build an older synthetic package source with an extra file in a kept skill, an extra core skill, and an extra lens.
+  const oldSrc = path.join(tmpBase, 'old-source');
+  fs.cpSync(REPO_ROOT, oldSrc, {
+    recursive: true,
+    filter: (p) => path.basename(p) !== '.git',
+  });
+  fs.writeFileSync(path.join(oldSrc, 'skills/core/work-planning/old.md'), '# Legacy Note\n');
+  const legacyCoreDir = path.join(oldSrc, 'skills/core/legacy-core');
+  fs.mkdirSync(legacyCoreDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(legacyCoreDir, 'SKILL.md'),
+    '---\nname: legacy-core\ndescription: Legacy core skill\n---\n\n# Legacy Core\n',
+  );
+  fs.writeFileSync(path.join(oldSrc, 'skills/lenses/lens-legacy.md'), '# Legacy Lens\n');
+  const oldRegPath = path.join(oldSrc, 'skills/registry.json');
+  const oldReg = JSON.parse(fs.readFileSync(oldRegPath, 'utf8'));
+  oldReg.skills.push({
+    name: 'legacy-core',
+    group: 'core',
+    source: 'skills/core/legacy-core',
+    manualOnly: false,
+    mirrorTargets: ['.agents/skills/legacy-core', '.claude/skills/legacy-core'],
+    pointerTargets: [],
+  });
+  oldReg.lenses.push({
+    name: 'lens-legacy',
+    source: 'skills/lenses/lens-legacy.md',
+    maxLines: 50,
+    syncTargets: [],
+  });
+  fs.writeFileSync(oldRegPath, `${JSON.stringify(oldReg, null, 2)}\n`);
+
+  const hostDir = path.join(tmpBase, 'host-upgrade');
+  fs.mkdirSync(hostDir, { recursive: true });
+  initGitRepo(hostDir, 'sha1');
+  assert.equal(runCli(['init', '--cwd', hostDir, '--source', oldSrc]).status, 0);
+
+  // Upgrade to current REPO_ROOT: sync succeeds, sync --check passes, repeat sync passes, and dropped files stay intact.
+  const up1 = runCli(['sync', '--cwd', hostDir, '--source', REPO_ROOT]);
+  assert.equal(up1.status, 0, up1.stderr || up1.stdout);
+  assert.equal(runCli(['sync', '--cwd', hostDir, '--source', REPO_ROOT, '--check']).status, 0);
+  const up2 = runCli(['sync', '--cwd', hostDir, '--source', REPO_ROOT]);
+  assert.equal(up2.status, 0, up2.stderr || up2.stdout);
+  assert.equal(fs.existsSync(path.join(hostDir, 'ops/agent-skills/core/work-planning/old.md')), true);
+  assert.equal(fs.existsSync(path.join(hostDir, 'ops/agent-skills/core/legacy-core/SKILL.md')), true);
+  assert.equal(fs.existsSync(path.join(hostDir, 'ops/agent-skills/lenses/lens-legacy.md')), true);
+
+  // [4-F2] Foreign lock entries with real SHA-256 digests must NEVER be deleted by sync or sync --no-factories.
+  const f2Host = path.join(tmpBase, 'host-foreign-lock');
+  fs.mkdirSync(f2Host, { recursive: true });
+  initGitRepo(f2Host, 'sha1');
+  assert.equal(runCli(['init', '--cwd', f2Host, '--with-factories']).status, 0);
+  fs.mkdirSync(path.join(f2Host, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(f2Host, 'src/x'), 'app code\n');
+  fs.mkdirSync(path.join(f2Host, 'ops/agent-skills/domains/x'), { recursive: true });
+  fs.writeFileSync(
+    path.join(f2Host, 'ops/agent-skills/domains/x/SKILL.md'),
+    '---\nname: x\ndescription: Host domain x\n---\n\n# X\n',
+  );
+  fs.writeFileSync(path.join(f2Host, 'ops/agent-skills/domains/x/notes.md'), 'domain notes\n');
+  const f2RegPath = path.join(f2Host, 'ops/agent-skills/registry.json');
+  const f2Reg = JSON.parse(fs.readFileSync(f2RegPath, 'utf8'));
+  f2Reg.skills.push({
+    name: 'x',
+    group: 'domains',
+    source: 'ops/agent-skills/domains/x',
+    manualOnly: false,
+    mirrorTargets: ['.agents/skills/x', '.claude/skills/x'],
+    pointerTargets: [],
+  });
+  fs.writeFileSync(f2RegPath, `${JSON.stringify(f2Reg, null, 2)}\n`);
+
+  const foreignPaths = ['README.md', 'src/x', '.git/config', 'ops/agent-skills/domains/x/notes.md'];
+  const lockPath = path.join(f2Host, '.collab/ai-workflow.lock.json');
+  const lock = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+  const savedContents = new Map();
+  for (const rel of foreignPaths) {
+    const abs = path.join(f2Host, rel);
+    const buf = fs.readFileSync(abs);
+    savedContents.set(rel, buf);
+    const hash = execFileSync(process.execPath, [
+      '-e',
+      `const fs=require('fs'),c=require('crypto');process.stdout.write(c.createHash('sha256').update(fs.readFileSync(process.argv[1])).digest('hex'));`,
+      abs,
+    ], { encoding: 'utf8' });
+    lock.managedFiles[rel] = { sha256: hash, executable: false };
+  }
+  fs.writeFileSync(lockPath, `${JSON.stringify(lock, null, 2)}\n`);
+
+  const plainSync = runCli(['sync', '--cwd', f2Host]);
+  assert.equal(plainSync.status, 0, plainSync.stderr || plainSync.stdout);
+  for (const rel of foreignPaths) {
+    assert.equal(fs.readFileSync(path.join(f2Host, rel)).equals(savedContents.get(rel)), true, `${rel} must survive plain sync`);
+  }
+
+  // Re-inject foreign entries and test sync --no-factories too (also verifies [4-N2] plain-text removal listing).
+  fs.writeFileSync(lockPath, `${JSON.stringify(lock, null, 2)}\n`);
+  const disableSync = runCli(['sync', '--cwd', f2Host, '--no-factories']);
+  assert.equal(disableSync.status, 0, disableSync.stderr || disableSync.stdout);
+  assert.match(disableSync.stdout, /^removed ops\/agent-skills\/factories\/review-factory\/scripts\/scan\.sh$/m);
+  for (const rel of foreignPaths) {
+    assert.equal(fs.readFileSync(path.join(f2Host, rel)).equals(savedContents.get(rel)), true, `${rel} must survive sync --no-factories`);
+  }
+});
+
+test('cli first init keeps registry when host already has its own skill ([4-F3]) and reports failure accurately ([4-N2], [4-N6])', (t) => {
+  const tmpBase = makeTempDir('aiwf-order4-f3-');
+  t.after(() => fs.rmSync(tmpBase, { recursive: true, force: true }));
+
+  const hostDir = path.join(tmpBase, 'host-own-skill');
+  fs.mkdirSync(hostDir, { recursive: true });
+  initGitRepo(hostDir, 'sha1');
+  const ownSkillPath = path.join(hostDir, '.claude/skills/my-own/SKILL.md');
+  const ownContent = '---\nname: my-own\ndescription: Existing host skill\n---\n\n# My Own\n';
+  fs.mkdirSync(path.dirname(ownSkillPath), { recursive: true });
+  fs.writeFileSync(ownSkillPath, ownContent);
+
+  const initRes = runCli(['init', '--cwd', hostDir]);
+  assert.equal(initRes.status, 1);
+  assert.doesNotMatch(initRes.stdout, /^Initialized ai-workflow/m);
+  assert.match(initRes.stderr, /^Initialization incomplete/m);
+  assert.match(initRes.stderr, /Register existing host skill/);
+  // Registry stays on disk so the user can register their skill; lockfile is NOT published yet.
+  const regPath = path.join(hostDir, 'ops/agent-skills/registry.json');
+  assert.equal(fs.existsSync(regPath), true);
+  assert.equal(fs.existsSync(path.join(hostDir, '.collab/ai-workflow.lock.json')), false);
+  assert.equal(fs.readFileSync(ownSkillPath, 'utf8'), ownContent);
+
+  // Move own skill into canonical domains source, register it, sync, and verify.
+  const domainDir = path.join(hostDir, 'ops/agent-skills/domains/my-own');
+  fs.mkdirSync(domainDir, { recursive: true });
+  fs.writeFileSync(path.join(domainDir, 'SKILL.md'), ownContent);
+  const reg = JSON.parse(fs.readFileSync(regPath, 'utf8'));
+  reg.skills.push({
+    name: 'my-own',
+    group: 'domains',
+    source: 'ops/agent-skills/domains/my-own',
+    manualOnly: false,
+    mirrorTargets: ['.claude/skills/my-own'],
+    pointerTargets: [],
+  });
+  fs.writeFileSync(regPath, `${JSON.stringify(reg, null, 2)}\n`);
+  const retrySync = runCli(['sync', '--cwd', hostDir]);
+  assert.equal(retrySync.status, 0, retrySync.stderr || retrySync.stdout);
+  assert.equal(runCli(['sync', '--cwd', hostDir, '--check']).status, 0);
+  assert.equal(fs.readFileSync(ownSkillPath, 'utf8'), ownContent);
+
+  // [4-N2] + [4-N6]: leftover factory files with lock entries stripped give conflict status and repair hint.
+  assert.equal(runCli(['sync', '--cwd', hostDir, '--with-factories']).status, 0);
+  const lockPath = path.join(hostDir, '.collab/ai-workflow.lock.json');
+  const lock = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+  lock.includeFactories = false;
+  for (const key of Object.keys(lock.managedFiles)) {
+    if (key.includes('/factories/')) delete lock.managedFiles[key];
+  }
+  fs.writeFileSync(lockPath, `${JSON.stringify(lock, null, 2)}\n`);
+  const conflictRes = runCli(['sync', '--cwd', hostDir, '--no-factories']);
+  assert.equal(conflictRes.status, 1);
+  assert.doesNotMatch(conflictRes.stdout, /^Synced ai-workflow/m);
+  assert.match(conflictRes.stderr, /^Sync rejected \(conflicts\)/m);
+  assert.match(conflictRes.stderr, /sync --with-factories.*sync --no-factories/);
 });
