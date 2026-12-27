@@ -230,11 +230,26 @@ for (const objectFormat of ['sha1', 'sha256']) {
     assert.equal(list.status, 0, `${list.stdout}\n${list.stderr}`);
     assert.match(list.stdout, /feat\/plan-1-first/);
 
-    // Verify idempotent title lookup and order listing from a second clean clone.
+    // Verify idempotent title lookup, order-post, order-list, and local-only init against valid origin ledgers from a second clean clone.
     const secondClone = path.join(tmpBase, 'second-clone');
     execFileSync('git', ['clone', bareDir, secondClone], { stdio: 'ignore' });
     execFileSync('git', ['-C', secondClone, 'config', 'user.name', 'Second Clone']);
     execFileSync('git', ['-C', secondClone, 'config', 'user.email', 'second@example.com']);
+
+    // init --init-ledgers in the second clone must recognize valid origin/* ledgers without creating divergent local roots.
+    const secondInit = runCli(['init', '--cwd', secondClone, '--preset', 'node-ts', '--init-ledgers', '--json']);
+    assert.equal(secondInit.status, 0, secondInit.stderr || secondInit.stdout);
+    const secondInitJson = JSON.parse(secondInit.stdout);
+    assert.equal(secondInitJson.ok, true);
+    assert.deepEqual(secondInitJson.ledgers.created, []);
+    assert.deepEqual(secondInitJson.ledgers.existing.sort(), ['origin/plan-ids', 'origin/work-orders']);
+    assert.equal(secondInitJson.ledgers.pushHint, null);
+    assert.equal(spawnSync('git', ['-C', secondClone, 'show-ref', '--verify', '--quiet', 'refs/heads/plan-ids']).status, 1);
+    assert.equal(spawnSync('git', ['-C', secondClone, 'show-ref', '--verify', '--quiet', 'refs/heads/work-orders']).status, 1);
+    const secondDoc = runCli(['doctor', '--cwd', secondClone, '--json']);
+    assert.equal(secondDoc.status, 0, secondDoc.stdout || secondDoc.stderr);
+    assert.equal(JSON.parse(secondDoc.stdout).checks.find((c) => c.id === 'git.repo').status, 'pass');
+
     const secondClaim = spawnSync('sh', [hsPath, 'claim-id', 'First bootstrapped order'], {
       cwd: secondClone,
       encoding: 'utf8',
@@ -249,6 +264,54 @@ for (const objectFormat of ['sha1', 'sha256']) {
     });
     assert.equal(secondList.status, 0, `${secondList.stdout}\n${secondList.stderr}`);
     assert.match(secondList.stdout, /feat\/plan-1-first/);
+
+    const secondNewClaim = spawnSync('sh', [hsPath, 'claim-id', 'Second clone order'], {
+      cwd: secondClone,
+      encoding: 'utf8',
+      env: hsEnv,
+    });
+    assert.equal(secondNewClaim.status, 0, `${secondNewClaim.stdout}\n${secondNewClaim.stderr}`);
+    assert.match(secondNewClaim.stdout, /^=== PLAN_ID: 3 ===$/m);
+    const order3File = path.join(tmpBase, 'order-3.md');
+    fs.writeFileSync(order3File, [
+      'ID: 3',
+      'TITLE: Second clone order',
+      'PRIORITY: P1',
+      'BRANCH: feat/plan-3-second-clone',
+      'BASE: main',
+      'WORKFLOW: CROSS',
+      'RISK: R1',
+      'COMPLEXITY: L2',
+      'MERGE_POLICY: AUTO_AFTER_PASS',
+      'BUILDER_MODEL: STANDARD',
+      'REVIEWER_MODEL: STANDARD',
+      'WRITE_SCOPE: src/server/content/second.mjs',
+      'MERGE_CLASS: APPROVED_IMPL',
+      'REVERSIBLE: YES',
+      'DECISION_BASIS: DEC-002 second clone verification',
+      'DEPLOY: NO',
+      '',
+      '## Builder',
+      '- Add second clone content module.',
+      '',
+      '## Reviewer',
+      '- Verify scope and tests.',
+      '',
+    ].join('\n'));
+    const secondPost = spawnSync('sh', [hsPath, 'order-post', order3File], {
+      cwd: secondClone,
+      encoding: 'utf8',
+      env: hsEnv,
+    });
+    assert.equal(secondPost.status, 0, `${secondPost.stdout}\n${secondPost.stderr}`);
+    assert.match(secondPost.stdout, /=== ORDER_POSTED: 3 \(feat\/plan-3-second-clone\) ===/);
+    const firstListAfterSecondPost = spawnSync('sh', [hsPath, 'order-list'], {
+      cwd: repoDir,
+      encoding: 'utf8',
+      env: hsEnv,
+    });
+    assert.equal(firstListAfterSecondPost.status, 0, `${firstListAfterSecondPost.stdout}\n${firstListAfterSecondPost.stderr}`);
+    assert.match(firstListAfterSecondPost.stdout, /feat\/plan-3-second-clone/);
 
     // Re-running init after claims/orders advances local refs must still preserve valid tips.
     execFileSync('git', ['-C', repoDir, 'fetch', 'origin', '+refs/heads/plan-ids:refs/heads/plan-ids', '+refs/heads/work-orders:refs/heads/work-orders'], { stdio: 'ignore' });
@@ -281,15 +344,21 @@ for (const objectFormat of ['sha1', 'sha256']) {
     execFileSync('git', ['-C', repoDir, 'update-ref', 'refs/heads/plan-ids', badPlanCommit]);
     const readmeBefore = fs.readFileSync(path.join(repoDir, 'README.md'), 'utf8');
 
+    // Plain-text init rejection must not print "Initialized ai-workflow".
+    const badInitText = runCli(['init', '--cwd', repoDir, '--preset', 'node-ts', '--init-ledgers']);
+    assert.equal(badInitText.status, 1);
+    assert.doesNotMatch(badInitText.stdout, /^Initialized ai-workflow/m);
+    assert.match(badInitText.stderr, /Initialization rejected/);
+
     // init --init-ledgers rejects malformed plan-ids without writing files, resetting plan-ids, or creating work-orders.
     const badInit = runCli(['init', '--cwd', repoDir, '--preset', 'node-ts', '--init-ledgers', '--json']);
     assert.equal(badInit.status, 1);
     const badInitJson = JSON.parse(badInit.stdout);
     assert.equal(badInitJson.ok, false);
-    assert.match(badInitJson.problems.join('\n'), /Malformed plan-ids ledger branch "plan-ids"/);
+    assert.match(badInitJson.problems.join('\n'), /Malformed plan-ids ledger ref "plan-ids"/);
     assert.deepEqual(badInitJson.ledgers.created, []);
     assert.equal(execFileSync('git', ['-C', repoDir, 'rev-parse', 'refs/heads/plan-ids'], { encoding: 'utf8' }).trim(), badPlanCommit);
-    assert.notEqual(spawnSync('git', ['-C', repoDir, 'show-ref', '--verify', '--quiet', 'refs/heads/work-orders']).status, 0);
+    assert.equal(spawnSync('git', ['-C', repoDir, 'show-ref', '--verify', '--quiet', 'refs/heads/work-orders']).status, 1);
     assert.equal(fs.existsSync(path.join(repoDir, '.collab/config.json')), false);
     assert.equal(fs.readFileSync(path.join(repoDir, 'README.md'), 'utf8'), readmeBefore);
 
@@ -315,12 +384,12 @@ for (const objectFormat of ['sha1', 'sha256']) {
     const badBothInit = runCli(['init', '--cwd', repoDir, '--preset', 'node-ts', '--init-ledgers', '--json']);
     assert.equal(badBothInit.status, 1);
     const badBothJson = JSON.parse(badBothInit.stdout);
-    assert.match(badBothJson.problems.join('\n'), /Malformed plan-ids ledger branch/);
-    assert.match(badBothJson.problems.join('\n'), /Malformed work-orders ledger branch/);
+    assert.match(badBothJson.problems.join('\n'), /Malformed plan-ids ledger ref/);
+    assert.match(badBothJson.problems.join('\n'), /Malformed work-orders ledger ref/);
     assert.equal(execFileSync('git', ['-C', repoDir, 'rev-parse', 'refs/heads/plan-ids'], { encoding: 'utf8' }).trim(), badPlanCommit);
     assert.equal(execFileSync('git', ['-C', repoDir, 'rev-parse', 'refs/heads/work-orders'], { encoding: 'utf8' }).trim(), badOrdersCommit);
 
-    // Push malformed plan-ids to temporary bare origin and verify handshake.sh claim-id rejects without resetting.
+    // Push malformed ledgers to temporary bare origin and verify both claim-id and a fresh clone's init/doctor reject without resetting.
     execFileSync('git', ['-C', repoDir, 'add', '.']);
     execFileSync('git', ['-C', repoDir, 'commit', '-m', 'vendor ai-workflow'], { stdio: 'ignore' });
     execFileSync('git', ['-C', repoDir, 'push', '-u', 'origin', 'main', 'plan-ids', 'work-orders'], { stdio: 'ignore' });
@@ -333,7 +402,82 @@ for (const objectFormat of ['sha1', 'sha256']) {
     assert.match(`${badClaim.stdout}\n${badClaim.stderr}`, /PLAN_ID_LEDGER_CORRUPT/);
     const remotePlanAfter = execFileSync('git', ['-C', bareDir, 'rev-parse', 'refs/heads/plan-ids'], { encoding: 'utf8' }).trim();
     assert.equal(remotePlanAfter, badPlanCommit);
+
+    const badRemoteClone = path.join(tmpBase, 'clone-bad-origin');
+    execFileSync('git', ['clone', bareDir, badRemoteClone], { stdio: 'ignore' });
+    // Verify init --init-ledgers rejects malformed origin/* ledgers in a clone with no local ledger branches.
+    const badOriginInit = runCli(['init', '--cwd', badRemoteClone, '--preset', 'node-ts', '--init-ledgers', '--json']);
+    assert.equal(badOriginInit.status, 1);
+    const badOriginInitJson = JSON.parse(badOriginInit.stdout);
+    assert.equal(badOriginInitJson.ok, false);
+    assert.deepEqual(badOriginInitJson.wrote, []);
+    assert.deepEqual(badOriginInitJson.ledgers.created, []);
+    assert.equal(badOriginInitJson.ledgers.pushHint, null);
+    assert.match(badOriginInitJson.problems.join('\n'), /origin\/plan-ids/);
+    assert.match(badOriginInitJson.problems.join('\n'), /origin\/work-orders/);
+    assert.equal(spawnSync('git', ['-C', badRemoteClone, 'show-ref', '--verify', '--quiet', 'refs/heads/plan-ids']).status, 1);
+    assert.equal(spawnSync('git', ['-C', badRemoteClone, 'show-ref', '--verify', '--quiet', 'refs/heads/work-orders']).status, 1);
+
+    const badOriginDoc = runCli(['doctor', '--cwd', badRemoteClone, '--json']);
+    assert.equal(badOriginDoc.status, 1);
+    const badOriginGit = JSON.parse(badOriginDoc.stdout).checks.find((c) => c.id === 'git.repo');
+    assert.equal(badOriginGit.status, 'fail');
+    assert.match(badOriginGit.details.join('\n'), /origin\/plan-ids/);
+    assert.match(badOriginGit.details.join('\n'), /origin\/work-orders/);
   });
+
+  for (const [branch, subject] of [
+    ['plan-ids', 'plan-id 41: real'],
+    ['work-orders', '[ORDER:NEW] 41 real'],
+  ]) {
+    test(`cli init and doctor reject dangling ${branch} ref without overwriting on ${objectFormat}`, (t) => {
+      const tmpBase = makeTempDir(`aiwf-dangling-${branch}-${objectFormat}-`);
+      t.after(() => fs.rmSync(tmpBase, { recursive: true, force: true }));
+
+      const repoDir = path.join(tmpBase, 'host-dangling');
+      fs.mkdirSync(repoDir, { recursive: true });
+      initGitRepo(repoDir, objectFormat);
+
+      const emptyTree = execFileSync('git', ['-C', repoDir, 'mktree'], { input: '', encoding: 'utf8' }).trim();
+      const tipOid = execFileSync(
+        'git',
+        ['-C', repoDir, 'commit-tree', emptyTree, '-m', subject],
+        { encoding: 'utf8' },
+      ).trim();
+      execFileSync('git', ['-C', repoDir, 'update-ref', `refs/heads/${branch}`, tipOid]);
+
+      // Remove only the tip commit's loose object file so the ref stays intact and dangling.
+      const looseObj = path.join(repoDir, '.git', 'objects', tipOid.slice(0, 2), tipOid.slice(2));
+      fs.chmodSync(looseObj, 0o644);
+      fs.unlinkSync(looseObj);
+
+      const refFile = path.join(repoDir, '.git', 'refs', 'heads', branch);
+      const rawRefBefore = fs.readFileSync(refFile, 'utf8').trim();
+      assert.equal(rawRefBefore, tipOid);
+      const otherBranch = branch === 'plan-ids' ? 'work-orders' : 'plan-ids';
+
+      const badInit = runCli(['init', '--cwd', repoDir, '--preset', 'node-ts', '--init-ledgers', '--json']);
+      assert.equal(badInit.status, 1);
+      const badInitJson = JSON.parse(badInit.stdout);
+      assert.equal(badInitJson.ok, false);
+      assert.deepEqual(badInitJson.wrote, []);
+      assert.deepEqual(badInitJson.ledgers.created, []);
+      assert.match(badInitJson.problems.join('\n'), new RegExp(`Malformed ${branch} ledger ref "${branch}"`));
+      assert.equal(fs.readFileSync(refFile, 'utf8').trim(), rawRefBefore);
+      assert.equal(fs.existsSync(path.join(repoDir, '.collab/config.json')), false);
+      assert.equal(spawnSync('git', ['-C', repoDir, 'show-ref', '--verify', '--quiet', `refs/heads/${otherBranch}`]).status, 1);
+
+      const filesInit = runCli(['init', '--cwd', repoDir, '--preset', 'node-ts', '--json']);
+      assert.equal(filesInit.status, 0, filesInit.stderr || filesInit.stdout);
+
+      const docRes = runCli(['doctor', '--cwd', repoDir, '--json']);
+      assert.equal(docRes.status, 1);
+      const gitCheck = JSON.parse(docRes.stdout).checks.find((c) => c.id === 'git.repo');
+      assert.equal(gitCheck.status, 'fail');
+      assert.match(gitCheck.details.join('\n'), new RegExp(branch));
+      assert.equal(fs.readFileSync(refFile, 'utf8').trim(), rawRefBefore);
+    });
+  }
 }
 
 test('cli init --with-factories --config-path workflow.config.json', (t) => {

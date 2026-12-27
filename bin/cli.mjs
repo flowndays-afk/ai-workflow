@@ -674,9 +674,18 @@ function gitEnvWithFallbackIdentity(cwd) {
   return env;
 }
 
+function probeRef(cwd, fullRef) {
+  const res = spawnSync('git', ['-C', cwd, 'show-ref', '--verify', '--quiet', fullRef], {
+    encoding: 'utf8',
+  });
+  if (res.status === 0) return { state: 'exists', detail: null };
+  if (res.status === 1) return { state: 'missing', detail: null };
+  const detail = (res.stderr || res.error?.message || `git show-ref exited ${String(res.status)}`).trim();
+  return { state: 'error', detail };
+}
+
 function branchExists(cwd, branchName) {
-  const res = spawnSync('git', ['-C', cwd, 'show-ref', '--verify', '--quiet', `refs/heads/${branchName}`]);
-  return res.status === 0;
+  return probeRef(cwd, `refs/heads/${branchName}`).state === 'exists';
 }
 
 const PLAN_ID_BOOTSTRAP_SUBJECT = 'plan-id 0: bootstrap';
@@ -688,8 +697,18 @@ function isGitWorkTree(cwd) {
   return spawnSync('git', ['-C', cwd, 'rev-parse', '--is-inside-work-tree'], { encoding: 'utf8' }).status === 0;
 }
 
-function readBranchTipSubject(cwd, branchName) {
-  const res = spawnSync('git', ['-C', cwd, 'log', '-1', '--format=%s', `refs/heads/${branchName}`], {
+function zeroOidForRepo(cwd) {
+  const fmt = execFileSync('git', ['-C', cwd, 'rev-parse', '--show-object-format'], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }).trim();
+  if (fmt === 'sha256') return '0'.repeat(64);
+  if (fmt === 'sha1') return '0'.repeat(40);
+  throw new Error(`Unsupported Git object format: ${fmt || 'unknown'}`);
+}
+
+function readRefTipSubject(cwd, fullRef) {
+  const res = spawnSync('git', ['-C', cwd, 'log', '-1', '--format=%s', fullRef], {
     encoding: 'utf8',
   });
   if (res.status !== 0) {
@@ -698,17 +717,30 @@ function readBranchTipSubject(cwd, branchName) {
   return { ok: true, subject: (res.stdout || '').replace(/\r?\n$/, '') };
 }
 
-function inspectLocalLedger(cwd, branchName, kind) {
-  if (!branchExists(cwd, branchName)) {
-    return { exists: false, valid: true, subject: null, problem: null };
+function inspectLedgerRef(cwd, fullRef, displayName, kind) {
+  const probe = probeRef(cwd, fullRef);
+  if (probe.state === 'missing') {
+    return { exists: false, valid: true, ref: fullRef, displayName, subject: null, problem: null };
   }
-  const tip = readBranchTipSubject(cwd, branchName);
+  if (probe.state === 'error') {
+    return {
+      exists: true,
+      valid: false,
+      ref: fullRef,
+      displayName,
+      subject: null,
+      problem: `Malformed ${kind} ledger ref "${displayName}": ${probe.detail} (existing ref preserved; inspect with \`git show-ref ${fullRef}\` and \`git log -n 5 --oneline ${displayName}\`)`,
+    };
+  }
+  const tip = readRefTipSubject(cwd, fullRef);
   if (!tip.ok) {
     return {
       exists: true,
       valid: false,
+      ref: fullRef,
+      displayName,
       subject: null,
-      problem: `Malformed ${kind} ledger branch "${branchName}": ${tip.error} (existing branch preserved; inspect with \`git log -n 5 --oneline ${branchName}\`)`,
+      problem: `Malformed ${kind} ledger ref "${displayName}": ${tip.error} (existing ref preserved; inspect with \`git log -n 5 --oneline ${displayName}\`)`,
     };
   }
   const re = kind === 'plan-ids' ? PLAN_ID_SUBJECT_RE : WORK_ORDER_SUBJECT_RE;
@@ -717,24 +749,43 @@ function inspectLocalLedger(cwd, branchName, kind) {
     return {
       exists: true,
       valid: false,
+      ref: fullRef,
+      displayName,
       subject: tip.subject,
-      problem: `Malformed ${kind} ledger branch "${branchName}": tip subject "${tip.subject}" does not match "${expected}" (existing branch preserved; inspect with \`git log -n 5 --oneline ${branchName}\`)`,
+      problem: `Malformed ${kind} ledger ref "${displayName}": tip subject "${tip.subject}" does not match "${expected}" (existing ref preserved; inspect with \`git log -n 5 --oneline ${displayName}\`)`,
     };
   }
-  return { exists: true, valid: true, subject: tip.subject, problem: null };
+  return { exists: true, valid: true, ref: fullRef, displayName, subject: tip.subject, problem: null };
+}
+
+function inspectSingleLedger(cwd, branchName, kind) {
+  const local = inspectLedgerRef(cwd, `refs/heads/${branchName}`, branchName, kind);
+  const remote = inspectLedgerRef(cwd, `refs/remotes/origin/${branchName}`, `origin/${branchName}`, kind);
+  const problems = [];
+  if (local.problem) problems.push(local.problem);
+  if (remote.problem) problems.push(remote.problem);
+  const exists = local.exists || remote.exists;
+  const existingLabel = local.exists ? branchName : (remote.exists ? `origin/${branchName}` : null);
+  return {
+    branchName,
+    exists,
+    valid: problems.length === 0,
+    existingLabel,
+    local,
+    remote,
+    problems,
+  };
 }
 
 function inspectLocalLedgers(cwd, config) {
   const planIdsBranch = config?.branches?.planIds || 'plan-ids';
   const ordersBranch = config?.branches?.orders || 'work-orders';
-  const planIds = inspectLocalLedger(cwd, planIdsBranch, 'plan-ids');
-  const orders = inspectLocalLedger(cwd, ordersBranch, 'work-orders');
+  const planIds = inspectSingleLedger(cwd, planIdsBranch, 'plan-ids');
+  const orders = inspectSingleLedger(cwd, ordersBranch, 'work-orders');
   const existing = [];
-  const problems = [];
-  if (planIds.exists) existing.push(planIdsBranch);
-  if (orders.exists) existing.push(ordersBranch);
-  if (planIds.problem) problems.push(planIds.problem);
-  if (orders.problem) problems.push(orders.problem);
+  if (planIds.existingLabel) existing.push(planIds.existingLabel);
+  if (orders.existingLabel) existing.push(orders.existingLabel);
+  const problems = [...planIds.problems, ...orders.problems];
   return { planIdsBranch, ordersBranch, planIds, orders, existing, problems };
 }
 
@@ -772,7 +823,9 @@ function createOrphanBranch(cwd, branchName, files, message) {
       encoding: 'utf8',
       env: idxEnv,
     }).trim();
-    execFileSync('git', ['-C', cwd, 'update-ref', `refs/heads/${branchName}`, commitHash], {
+    const zeroOid = zeroOidForRepo(cwd);
+    // Create-only update refuses to overwrite any existing or dangling ref.
+    execFileSync('git', ['-C', cwd, 'update-ref', `refs/heads/${branchName}`, commitHash, zeroOid], {
       env: idxEnv,
     });
     return commitHash;
@@ -1157,7 +1210,7 @@ export function doctorRepo({ cwd = process.cwd(), configPath = null } = {}) {
       ['-C', rootDir, 'show-ref', '--verify', '--quiet', `refs/remotes/origin/${defaultBranch}`],
     ).status === 0;
     if (ledgerCheck.problems.length > 0) {
-      push('git.repo', 'fail', `Malformed local ledger branch(es) (${ledgerCheck.problems.length})`, ledgerCheck.problems);
+      push('git.repo', 'fail', `Malformed ledger ref(s) (${ledgerCheck.problems.length})`, ledgerCheck.problems);
     } else {
       const missingNotes = [];
       if (!hasDefault) missingNotes.push(`local branch ${defaultBranch}`);
@@ -1165,7 +1218,7 @@ export function doctorRepo({ cwd = process.cwd(), configPath = null } = {}) {
       if (!hasOrders) missingNotes.push(`ledger ${ledgerCheck.ordersBranch}`);
       if (!hasPlanIds) missingNotes.push(`ledger ${ledgerCheck.planIdsBranch}`);
       if (missingNotes.length === 0) {
-        push('git.repo', 'pass', `Git repository ready (${defaultBranch}, origin/${defaultBranch}, ${ledgerCheck.ordersBranch}, ${ledgerCheck.planIdsBranch})`);
+        push('git.repo', 'pass', `Git repository ready (${defaultBranch}, origin/${defaultBranch}, ${ledgerCheck.orders.existingLabel}, ${ledgerCheck.planIds.existingLabel})`);
       } else {
         push('git.repo', 'warn', `Missing optional/uninitialized refs: ${missingNotes.join(', ')}`);
       }
@@ -1274,6 +1327,9 @@ export function runCli(argv, io = { out: (s) => console.log(s), err: (s) => cons
     });
     if (opts.json) {
       io.out(JSON.stringify(res, null, 2));
+    } else if (!res.ok && res.wrote.length === 0) {
+      io.err(`Initialization rejected (${res.problems.length} problem(s)); no files or ledger refs were modified.`);
+      for (const p of res.problems) io.err(`ERROR: ${p}`);
     } else {
       io.out(`Initialized ai-workflow (config: ${res.configPath}, sourceRoot: ${res.sourceRoot}, factories: ${res.includeFactories ? 'on' : 'off'})`);
       io.out(`Wrote ${res.wrote.length} file(s); preserved ${res.preserved.length} existing file(s).`);
