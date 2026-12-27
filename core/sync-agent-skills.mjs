@@ -23,7 +23,7 @@ const DEFAULT_REQUIRED_EXEC_SOURCES = Object.freeze([
   'ops/agent-skills/core/git-handshake/scripts/handshake.sh',
 ]);
 
-function readFrontmatter(file) {
+export function readFrontmatter(file) {
   const text = fs.readFileSync(file, 'utf8').replaceAll('\r\n', '\n');
   const m = text.match(/^---\n([\s\S]*?)\n---\n/);
   if (!m) throw new Error(`${file}: missing frontmatter`);
@@ -38,7 +38,7 @@ function readFrontmatter(file) {
   return { name, description, manualOnly: pick('disable-model-invocation') === 'true' };
 }
 
-function pointerContent(targetDir, fm) {
+export function pointerContent(targetDir, fm) {
   const manualLine = fm.manualOnly ? '\ndisable-model-invocation: true' : '';
   const manualNote = fm.manualOnly
     ? '\nInvoke only when the user explicitly requests this skill; do not trigger automatically.\n'
@@ -108,6 +108,7 @@ export function syncAgentSkills({
   check = false,
   linkGlobal = false,
   homeDir = os.homedir(),
+  onBeforeWrite = null,
 } = {}) {
   const ROOT = path.resolve(rootDir);
   let config = mergeConfig({});
@@ -133,6 +134,33 @@ export function syncAgentSkills({
   const problems = [];
   const wrote = [];
   const linked = [];
+  const reportedSymlinks = new Set();
+
+  const recordSymlinkProblem = (rel) => {
+    const msg = `${rel} is a symlink (forbidden in repo)`;
+    if (!reportedSymlinks.has(rel)) {
+      reportedSymlinks.add(rel);
+      problems.push(msg);
+    }
+  };
+
+  const findSymlinkAncestor = (relPath) => {
+    const parts = relPath.split('/').filter(Boolean);
+    let cur = ROOT;
+    for (let i = 0; i < parts.length; i += 1) {
+      cur = path.join(cur, parts[i]);
+      let lst;
+      try {
+        lst = fs.lstatSync(cur);
+      } catch {
+        return null;
+      }
+      if (lst.isSymbolicLink()) {
+        return parts.slice(0, i + 1).join('/');
+      }
+    }
+    return null;
+  };
 
   if (linkGlobal) {
     for (const genDir of generatedTargets) {
@@ -169,11 +197,16 @@ export function syncAgentSkills({
   }
 
   const syncFile = (target, content, mode = 0o644) => {
+    const symAncestor = findSymlinkAncestor(target);
+    if (symAncestor) {
+      recordSymlinkProblem(symAncestor);
+      return;
+    }
     const abs = path.join(ROOT, target);
     if (fs.existsSync(abs)) {
       const lst = fs.lstatSync(abs);
       if (lst.isSymbolicLink()) {
-        problems.push(`${target} is a symlink (forbidden in repo)`);
+        recordSymlinkProblem(target);
         return;
       }
       const current = fs.readFileSync(abs);
@@ -195,6 +228,9 @@ export function syncAgentSkills({
       problems.push(`${target} is out of date`);
       return;
     }
+    if (typeof onBeforeWrite === 'function') {
+      onBeforeWrite(target);
+    }
     fs.mkdirSync(path.dirname(abs), { recursive: true });
     fs.writeFileSync(abs, content);
     fs.chmodSync(abs, (mode & 0o111) !== 0 ? 0o755 : 0o644);
@@ -209,7 +245,7 @@ export function syncAgentSkills({
       const p = path.join(dir, entry.name);
       const lst = fs.lstatSync(p);
       if (lst.isSymbolicLink()) {
-        problems.push(`${path.relative(ROOT, p)} is a symlink (forbidden in repo)`);
+        recordSymlinkProblem(path.relative(ROOT, p).split(path.sep).join('/'));
         continue;
       }
       if (lst.isDirectory()) out.push(...listFiles(p).map((f) => path.join(entry.name, f)));
@@ -219,6 +255,11 @@ export function syncAgentSkills({
   };
 
   const checkNoSymlinks = (relDir) => {
+    const symAncestor = findSymlinkAncestor(relDir);
+    if (symAncestor) {
+      recordSymlinkProblem(symAncestor);
+      return;
+    }
     const abs = path.join(ROOT, relDir);
     if (!fs.existsSync(abs)) return;
     const walk = (cur) => {
@@ -227,7 +268,7 @@ export function syncAgentSkills({
         const p = path.join(cur, entry);
         const lst = fs.lstatSync(p);
         if (lst.isSymbolicLink()) {
-          problems.push(`${path.relative(ROOT, p)} is a symlink (forbidden in repo)`);
+          recordSymlinkProblem(path.relative(ROOT, p).split(path.sep).join('/'));
         } else if (lst.isDirectory()) {
           walk(p);
         }
