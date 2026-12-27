@@ -2,7 +2,7 @@
 
 Cross-model AI collaboration workflow with Git-native work orders, independent peer review, and trusted local CI merge gates.
 
-> Status: **v0.1 migration in progress.** Steps 1–4 (config contract, policy engine, decoupled `core/handshake.sh`, generic `core/verify-local-ci.sh`, all 8 companion Node modules, English core skills, generic dual lenses, optional polling-mode factories, leak guard, tests, and CI) are live.
+> Status: **v0.1 migration in progress.** Steps 1–5 (config contract, policy engine, decoupled `core/handshake.sh`, generic `core/verify-local-ci.sh`, all 8 companion Node modules, English core skills, generic dual lenses, optional polling-mode factories, vendoring CLI `bin/cli.mjs`, host repo templates, leak guard, tests, and CI) are live.
 
 ## Why This Exists
 
@@ -75,6 +75,34 @@ node core/config-loader.mjs --config config/examples/node-ts.json check-scope au
 node core/config-loader.mjs --config config/examples/node-ts.json check-topic "update pricing table"
 ```
 
+## Vendoring CLI & Host Templates
+
+Host repositories vendor ordinary files (never Git submodules or symlinks) so trusted `git show origin/<default>:<path>` extraction always succeeds:
+
+```sh
+# Initialize a host repository with config, templates, vendored files, and optional local ledger branches
+node bin/cli.mjs init --cwd /path/to/host-repo --preset node-ts --init-ledgers
+
+# Include optional polling-mode factory skills and place config at workflow.config.json
+node bin/cli.mjs init --cwd /path/to/host-repo --preset minimal --config-path workflow.config.json --with-factories
+
+# Re-sync from a pinned Git commit or tag in a local ai-workflow checkout
+node bin/cli.mjs sync --cwd /path/to/host-repo --source /path/to/ai-workflow --pin v0.1.0
+
+# Verify zero drift without modifying files
+node bin/cli.mjs sync --cwd /path/to/host-repo --check
+
+# Run read-only repository health checks
+node bin/cli.mjs doctor --cwd /path/to/host-repo
+```
+
+Vendored host layout:
+
+- `.collab/config.json` (or `workflow.config.json`), `.collab/config.schema.json`, and `.collab/ai-workflow.lock.json` (records SHA-256 digests and executable bits of managed files; user-owned files such as `AGENTS.md`, `ops/agent-skills/domains/**`, `ops/agent-skills/core/decision-agent/references/rules.md`, and `ops/agent-skills/registry.json` stay editable).
+- `scripts/collab/` — `handshake.sh`, `verify-local-ci.sh`, and all companion `.mjs` modules.
+- `ops/agent-skills/` — canonical skill sources (including `handshake.sh` + `config-loader.mjs` under `core/git-handshake/scripts/`), mirrored as ordinary files into `.agents/skills/` and `.claude/skills/`.
+- `templates/` — starter `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `work-order.md` (copied to `docs/work-order-template.md`), and optional `ci-workflow.yml`.
+
 ## Verification
 
 Run the full verification suite locally (zero external dependencies):
@@ -84,10 +112,10 @@ npm run verify
 ```
 
 This runs:
-1. `npm run syntax-check` (`sh -n` on core and factory shell scripts and `node --check` on all `core/*.mjs` and `scripts/*.mjs`).
+1. `npm run syntax-check` (`sh -n` on core and factory shell scripts and `node --check` on all `bin/*.mjs`, `core/*.mjs`, and `scripts/*.mjs`).
 2. `npm run leak-check` (`scripts/leak-check.mjs`) - blocks symlinks, secret markers, private-project leftovers, and non-English CJK text.
 3. `npm run validate-examples` (`scripts/validate-examples.mjs`) - validates every starter configuration against the schema and verifies the non-removable protected path floor.
-4. `npm test` (`node --test 'tests/**/*.test.mjs'`) - runs unit, git-ref isolation, policy boundary, CLI, end-to-end handshake, companion module, and skills library tests.
+4. `npm test` (`node --test 'tests/**/*.test.mjs'`) - runs unit, git-ref isolation, policy boundary, CLI, end-to-end handshake, companion module, skills library, and vendoring CLI tests.
 
 ## v0.1 Migration Roadmap
 
@@ -97,7 +125,7 @@ This runs:
 | 2 | Decouple core Git handshake engine (`core/handshake.sh`) and `core/verify-local-ci.sh` onto `core/config-loader.mjs` | Complete |
 | 3 | Parameterize Node companion scripts (`review-route`, `review-carryover`, `order-priority`, `decision-lookup`, `delivery-skills`, `sync-agent-skills`, `setup-labels`, `order-dashboard`), forward-compat schema, and R3 preauth hardening | Complete |
 | 4 | Publish English core skills (9), generic dual lenses (2), and optional polling-mode factory skills (2 + decoupled `scan.sh`/`watch.sh`) | Complete |
-| 5 | Add vendoring CLI (`init`, `sync`, `doctor`) and host repo templates | Planned |
+| 5 | Add vendoring CLI (`init`, `sync`, `doctor`) and host repo templates | Complete |
 | 6 | Migrate isolated mock-repo integration test suite | Planned |
 | 7 | Expand quickstart guide, architecture docs, `CONTRIBUTING.md`, `SECURITY.md` | Planned |
 | 8 | Final audit and `v0.1.0` tag | Planned |

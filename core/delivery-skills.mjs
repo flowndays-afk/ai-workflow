@@ -132,7 +132,7 @@ function readMarkdownBody(rootDir, relPath) {
 export function stageInstructions(stage, files = [], options = {}) {
   if (!Object.hasOwn(stages, stage)) throw new Error(`Unknown delivery stage: ${stage}`);
   const cfg = options.config ?? mergeConfig({});
-  const rootDir = options.rootDir ?? path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+  const rootDir = options.rootDir ?? process.cwd();
   const mirrorDir = options.skillMirrorDir ?? cfg.skills?.generatedTargets?.[0] ?? '.agents/skills';
   const [action, names] = stages[stage];
   const attachLenses = (stage === 'review' || stage === 'recheck')

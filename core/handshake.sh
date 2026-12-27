@@ -3172,7 +3172,7 @@ review_carries_over() {
   _rc_root=$(git rev-parse --show-toplevel) && _rc_dir=$(mktemp -d) || return 1
   _rc_out=""
   # Never run the candidate's or the workspace's copy.
-  if hs_extract_trusted_file "$2" "$_rc_dir/review-carryover.mjs" scripts/review-carryover.mjs core/review-carryover.mjs >/dev/null && \
+  if hs_extract_trusted_file "$2" "$_rc_dir/review-carryover.mjs" scripts/collab/review-carryover.mjs scripts/review-carryover.mjs core/review-carryover.mjs >/dev/null && \
      hs_extract_trusted_file "$2" "$_rc_dir/config-loader.mjs" core/config-loader.mjs scripts/collab/config-loader.mjs .agents/skills/git-handshake/scripts/config-loader.mjs >/dev/null; then
     _rc_out=$(cd "$_rc_root" && env -u NODE_OPTIONS -u NODE_PATH node "$_rc_dir/review-carryover.mjs" \
       --base "$1" --main "$2" --ready "$3" 2>/dev/null) || _rc_out="CARRYOVER_NO ${_rc_out:-checker failed}"
@@ -3824,7 +3824,7 @@ run_local_ci_verify() {
   # Security invariant: NEVER execute the candidate branch's copy of verify-local-ci.sh.
   hs_ensure_loader
   _lci_gate_cmd=""
-  if ! hs_extract_trusted_file "$BASE_SHA" "$VERIFY_SCRIPT" scripts/verify-local-ci.sh core/verify-local-ci.sh >/dev/null; then
+  if ! hs_extract_trusted_file "$BASE_SHA" "$VERIFY_SCRIPT" scripts/collab/verify-local-ci.sh scripts/verify-local-ci.sh core/verify-local-ci.sh >/dev/null; then
     _lci_gate_cmd=$(env -u NODE_OPTIONS -u NODE_PATH node "$_HS_LOADER" --git-ref "$BASE_SHA" get ci.localGateCommand 2>/dev/null || true)
     if [ -z "$_lci_gate_cmd" ]; then
       echo "=== MERGE_BLOCKED: trusted verify-local-ci.sh and ci.localGateCommand unavailable on origin/$_lci_base ===" >&2

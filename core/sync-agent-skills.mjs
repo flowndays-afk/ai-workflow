@@ -102,7 +102,7 @@ Use [work-orders](../work-orders/SKILL.md) for queue coordination and [git-hands
  * Returns { ok, wrote, problems, linked }.
  */
 export function syncAgentSkills({
-  rootDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..'),
+  rootDir = process.cwd(),
   configPath = null,
   registryPath = null,
   check = false,
@@ -431,7 +431,7 @@ export function syncAgentSkills({
 
 export function parseCliArgs(argv) {
   const opts = {
-    rootDir: path.resolve(path.dirname(new URL(import.meta.url).pathname), '..'),
+    rootDir: process.cwd(),
     configPath: null,
     registryPath: null,
     check: false,
@@ -458,7 +458,7 @@ if (isEntrypoint) {
     for (const l of res.linked) console.log(`linked ${l.dst} -> ${l.src}`);
     if (!res.ok) {
       console.error(res.problems.join('\n'));
-      console.error('Run: node core/sync-agent-skills.mjs');
+      console.error('Run the skill synchronizer (e.g. node scripts/collab/sync-agent-skills.mjs or ai-workflow sync)');
       process.exitCode = 1;
     } else if (opts.check) {
       console.log('agent skills in sync');

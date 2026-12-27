@@ -1,0 +1,28 @@
+name: ai-workflow-check
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  workflow-policy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Validate workflow config
+        run: node scripts/collab/config-loader.mjs validate --require-exists
+
+      - name: Verify agent skill mirrors
+        run: node scripts/collab/sync-agent-skills.mjs --check

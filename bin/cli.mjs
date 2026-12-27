@@ -1,0 +1,1250 @@
+#!/usr/bin/env node
+// Zero-dependency vendoring CLI for ai-workflow.
+// Commands:
+//   ai-workflow init   [options]   Scaffold config, templates, vendored files, and optional ledgers
+//   ai-workflow sync   [options]   Vendor or verify ordinary-file scripts, skills, and lockfile
+//   ai-workflow doctor [options]   Read-only health check on a host repository
+//
+// Security invariant: vendored files are always ordinary files (never symlinks or git submodules)
+// so trusted `git show origin/<default>:<path>` extraction always succeeds.
+
+import { execFileSync, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import {
+  BASE_PROTECTED_PATHS,
+  CONFIG_CANDIDATE_RELPATHS,
+  CONFIG_DEFAULT_RELPATH,
+  loadConfig,
+  mergeConfig,
+  validateConfigObject,
+} from '../core/config-loader.mjs';
+import { syncAgentSkills } from '../core/sync-agent-skills.mjs';
+
+const PACKAGE_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+const LOCKFILE_RELPATH = '.collab/ai-workflow.lock.json';
+const SCHEMA_RELPATH = '.collab/config.schema.json';
+const SCRIPTS_DIR_RELPATH = 'scripts/collab';
+const VALID_PRESETS = new Set(['minimal', 'node-ts', 'python', 'go']);
+
+const COMPANION_SHELL_SCRIPTS = Object.freeze([
+  'handshake.sh',
+  'verify-local-ci.sh',
+]);
+
+const COMPANION_MJS_SCRIPTS = Object.freeze([
+  'config-loader.mjs',
+  'review-carryover.mjs',
+  'review-route.mjs',
+  'order-priority.mjs',
+  'decision-lookup.mjs',
+  'delivery-skills.mjs',
+  'sync-agent-skills.mjs',
+  'setup-labels.mjs',
+  'order-dashboard.mjs',
+]);
+
+const TEMPLATE_FILES = Object.freeze([
+  ['templates/AGENTS.md', 'AGENTS.md'],
+  ['templates/CLAUDE.md', 'CLAUDE.md'],
+  ['templates/GEMINI.md', 'GEMINI.md'],
+  ['templates/work-order.md', 'docs/work-order-template.md'],
+]);
+
+function readPackageVersion(sourceDir = PACKAGE_ROOT) {
+  const pkgPath = path.join(sourceDir, 'package.json');
+  if (fs.existsSync(pkgPath)) {
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+    if (typeof pkg.version === 'string' && pkg.version) return pkg.version;
+  }
+  return '0.0.0';
+}
+
+function sha256Buffer(buf) {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+function toPosix(rel) {
+  return rel.split(path.sep).join('/');
+}
+
+function isSafeRelativePath(rel) {
+  if (typeof rel !== 'string' || !rel || rel.includes('\0')) return false;
+  if (path.isAbsolute(rel) || /^[A-Za-z]:/.test(rel)) return false;
+  const norm = path.posix.normalize(rel.replaceAll('\\', '/'));
+  if (norm === '.' || norm === '..' || norm.startsWith('../') || norm.startsWith('/')) return false;
+  return true;
+}
+
+function assertSafeRelativePath(rel, label = 'path') {
+  if (!isSafeRelativePath(rel)) {
+    throw new Error(`Unsafe ${label}: ${String(rel)}`);
+  }
+  return path.posix.normalize(rel.replaceAll('\\', '/'));
+}
+
+function assertNoSymlinkAncestors(rootDir, relPath) {
+  const parts = relPath.split('/');
+  let cur = path.resolve(rootDir);
+  for (let i = 0; i < parts.length; i += 1) {
+    cur = path.join(cur, parts[i]);
+    let lst;
+    try {
+      lst = fs.lstatSync(cur);
+    } catch {
+      return;
+    }
+    if (lst.isSymbolicLink()) {
+      const partial = parts.slice(0, i + 1).join('/');
+      throw new Error(`Refusing to traverse or overwrite symlink: ${partial}`);
+    }
+  }
+}
+
+function findSymlinksInTree(rootDir, relDir) {
+  const abs = path.join(rootDir, relDir);
+  const found = [];
+  let lst;
+  try {
+    lst = fs.lstatSync(abs);
+  } catch {
+    return found;
+  }
+  if (lst.isSymbolicLink()) {
+    found.push(toPosix(relDir));
+    return found;
+  }
+  if (!lst.isDirectory()) return found;
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir)) {
+      if (entry === '.git' || entry === '__pycache__') continue;
+      const p = path.join(dir, entry);
+      const st = fs.lstatSync(p);
+      if (st.isSymbolicLink()) {
+        found.push(toPosix(path.relative(rootDir, p)));
+      } else if (st.isDirectory()) {
+        walk(p);
+      }
+    }
+  };
+  walk(abs);
+  return found.sort();
+}
+
+function collectSourceFiles(sourceDir, relSubdir) {
+  const absSub = path.join(sourceDir, relSubdir);
+  const files = [];
+  if (!fs.existsSync(absSub)) return files;
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir)) {
+      if (entry === '__pycache__' || entry === '.DS_Store') continue;
+      const full = path.join(dir, entry);
+      const lst = fs.lstatSync(full);
+      if (lst.isSymbolicLink()) {
+        throw new Error(`Source contains forbidden symlink: ${toPosix(path.relative(sourceDir, full))}`);
+      }
+      if (lst.isDirectory()) walk(full);
+      else if (lst.isFile()) {
+        files.push({
+          rel: toPosix(path.relative(absSub, full)),
+          abs: full,
+          executable: (lst.mode & 0o111) !== 0,
+        });
+      }
+    }
+  };
+  walk(absSub);
+  return files.sort((a, b) => a.rel.localeCompare(b.rel));
+}
+
+function validatePinRef(pin) {
+  if (typeof pin !== 'string' || !pin.trim()) {
+    throw new Error('--pin requires a non-empty Git ref or commit SHA');
+  }
+  if (pin.startsWith('-') || /[\s\0]/.test(pin)) {
+    throw new Error(`Invalid --pin ref: ${pin}`);
+  }
+  return pin;
+}
+
+function resolveSource({ source = null, pin = null } = {}) {
+  const rawSource = path.resolve(source ?? PACKAGE_ROOT);
+  if (!fs.existsSync(rawSource)) {
+    throw new Error(`Source directory does not exist: ${rawSource}`);
+  }
+
+  if (pin !== null) {
+    const validPin = validatePinRef(pin);
+    let sourceCommit;
+    try {
+      sourceCommit = execFileSync('git', ['-C', rawSource, 'rev-parse', '--verify', `${validPin}^{commit}`], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }).trim();
+    } catch (err) {
+      throw new Error(`Unable to resolve --pin "${validPin}" in ${rawSource}: ${err.stderr?.toString().trim() || err.message}`);
+    }
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-workflow-pin-'));
+    try {
+      const archive = spawnSync('git', ['-C', rawSource, 'archive', '--format=tar', sourceCommit], {
+        maxBuffer: 128 * 1024 * 1024,
+      });
+      if (archive.status !== 0) {
+        throw new Error(`git archive failed for ${sourceCommit}: ${(archive.stderr || '').toString().trim()}`);
+      }
+      const extract = spawnSync('tar', ['-xf', '-', '-C', tmpDir], {
+        input: archive.stdout,
+        maxBuffer: 16 * 1024 * 1024,
+      });
+      if (extract.status !== 0) {
+        throw new Error(`tar extract failed: ${(extract.stderr || '').toString().trim()}`);
+      }
+      const symlinks = findSymlinksInTree(tmpDir, '.');
+      if (symlinks.length > 0) {
+        throw new Error(`Pinned snapshot contains forbidden symlinks: ${symlinks.join(', ')}`);
+      }
+      return {
+        sourceDir: tmpDir,
+        sourceCommit,
+        pin: validPin,
+        cleanup: () => fs.rmSync(tmpDir, { recursive: true, force: true }),
+      };
+    } catch (err) {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+      throw err;
+    }
+  }
+
+  let sourceCommit = null;
+  try {
+    sourceCommit = execFileSync('git', ['-C', rawSource, 'rev-parse', '--verify', 'HEAD'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim() || null;
+  } catch {
+    sourceCommit = null;
+  }
+  return {
+    sourceDir: rawSource,
+    sourceCommit,
+    pin: null,
+    cleanup: () => {},
+  };
+}
+
+function readExistingLock(cwd) {
+  const abs = path.join(cwd, LOCKFILE_RELPATH);
+  if (!fs.existsSync(abs)) return null;
+  try {
+    const lst = fs.lstatSync(abs);
+    if (lst.isSymbolicLink() || !lst.isFile()) return null;
+    const parsed = JSON.parse(fs.readFileSync(abs, 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function detectExistingHostConfig(cwd, explicitConfigPath = null) {
+  if (explicitConfigPath) {
+    const abs = path.resolve(cwd, explicitConfigPath);
+    return fs.existsSync(abs) ? { exists: true, relPath: toPosix(path.relative(cwd, abs)) } : { exists: false, relPath: null };
+  }
+  const found = [];
+  for (const rel of CONFIG_CANDIDATE_RELPATHS) {
+    const abs = path.join(cwd, rel);
+    try {
+      const lst = fs.lstatSync(abs);
+      if (lst.isFile() || lst.isSymbolicLink()) found.push(rel);
+    } catch {
+      // Not present.
+    }
+  }
+  if (found.length > 1) {
+    throw new Error(`Multiple config files found (${found.join(', ')}); pass --config to disambiguate`);
+  }
+  return found.length === 1 ? { exists: true, relPath: found[0] } : { exists: false, relPath: null };
+}
+
+function tryLoadHostConfig(cwd, configPath = null) {
+  if (configPath) {
+    return { config: loadConfig({ cwd, configPath, requireExists: true }), found: true };
+  }
+  const detected = detectExistingHostConfig(cwd);
+  if (!detected.exists) return { config: mergeConfig({}), found: false };
+  return { config: loadConfig({ cwd, configPath: detected.relPath, requireExists: true }), found: true };
+}
+
+function remapSourcePrefix(p, sourceRoot) {
+  if (typeof p !== 'string') return p;
+  if (p === 'skills') return sourceRoot;
+  if (p.startsWith('skills/')) return `${sourceRoot}/${p.slice('skills/'.length)}`;
+  return p;
+}
+
+function transformRegistry({ sourceRegistry, existingRegistry, sourceRoot, includeFactories }) {
+  const allManagedSkillNames = new Set((sourceRegistry.skills ?? []).map((s) => s.name));
+  const allManagedLensNames = new Set((sourceRegistry.lenses ?? []).map((l) => l.name));
+
+  const managedSkills = (sourceRegistry.skills ?? [])
+    .filter((s) => includeFactories || s.group !== 'factories')
+    .map((s) => ({
+      ...s,
+      source: remapSourcePrefix(s.source, sourceRoot),
+    }));
+
+  const managedLenses = (sourceRegistry.lenses ?? []).map((l) => ({
+    ...l,
+    source: remapSourcePrefix(l.source, sourceRoot),
+  }));
+
+  const customSkills = existingRegistry && Array.isArray(existingRegistry.skills)
+    ? existingRegistry.skills.filter((s) => s && !allManagedSkillNames.has(s.name))
+    : [];
+  const customLenses = existingRegistry && Array.isArray(existingRegistry.lenses)
+    ? existingRegistry.lenses.filter((l) => l && !allManagedLensNames.has(l.name))
+    : [];
+
+  const managedExec = new Set(
+    (sourceRegistry.requiredExecutableSources ?? [])
+      .filter((p) => includeFactories || !p.startsWith('skills/factories/'))
+      .map((p) => remapSourcePrefix(p, sourceRoot)),
+  );
+  managedExec.add(`${sourceRoot}/core/git-handshake/scripts/handshake.sh`);
+
+  if (existingRegistry && Array.isArray(existingRegistry.requiredExecutableSources)) {
+    for (const p of existingRegistry.requiredExecutableSources) {
+      if (typeof p === 'string' && !p.startsWith(`${sourceRoot}/factories/`) && !p.startsWith('skills/')) {
+        managedExec.add(p);
+      }
+    }
+  }
+
+  const skeletonFactories = includeFactories
+    ? (sourceRegistry.skeletonRules?.factories ?? []).map((p) => remapSourcePrefix(p, sourceRoot))
+    : [];
+
+  const deprecatedSkills = Array.from(new Set([
+    ...(Array.isArray(sourceRegistry.deprecatedSkills) ? sourceRegistry.deprecatedSkills : []),
+    ...(Array.isArray(existingRegistry?.deprecatedSkills) ? existingRegistry.deprecatedSkills : []),
+  ]));
+
+  return {
+    schemaVersion: sourceRegistry.schemaVersion ?? 1,
+    singleSourceRoot: sourceRoot,
+    generatedTargets: Array.isArray(sourceRegistry.generatedTargets)
+      ? [...sourceRegistry.generatedTargets]
+      : ['.agents/skills', '.claude/skills'],
+    globalLinkTargets: existingRegistry?.globalLinkTargets ?? sourceRegistry.globalLinkTargets ?? {
+      agents: '~/.agents/skills',
+      claude: '~/.claude/skills',
+    },
+    forbidRepoSymlinks: true,
+    deprecatedSkills,
+    requiredExecutableSources: Array.from(managedExec),
+    skeletonRules: {
+      requiredSections: Array.isArray(sourceRegistry.skeletonRules?.requiredSections)
+        ? [...sourceRegistry.skeletonRules.requiredSections]
+        : [],
+      factories: skeletonFactories,
+    },
+    lenses: [...managedLenses, ...customLenses],
+    skills: [...managedSkills, ...customSkills],
+  };
+}
+
+function buildManagedPlan({ sourceDir, sourceRoot, includeFactories }) {
+  const entries = [];
+  const add = (destRel, srcAbs, executable = false) => {
+    const buf = fs.readFileSync(srcAbs);
+    entries.push({
+      destRel: toPosix(destRel),
+      buf,
+      executable: Boolean(executable),
+      sha256: sha256Buffer(buf),
+    });
+  };
+
+  // Config JSON schema
+  const schemaSrc = path.join(sourceDir, 'config', 'config.schema.json');
+  if (!fs.existsSync(schemaSrc)) {
+    throw new Error(`Missing config schema in source: ${schemaSrc}`);
+  }
+  add(SCHEMA_RELPATH, schemaSrc, false);
+
+  // Core scripts -> scripts/collab/
+  for (const name of COMPANION_SHELL_SCRIPTS) {
+    const src = path.join(sourceDir, 'core', name);
+    if (!fs.existsSync(src)) throw new Error(`Missing core script in source: core/${name}`);
+    add(`${SCRIPTS_DIR_RELPATH}/${name}`, src, true);
+  }
+  for (const name of COMPANION_MJS_SCRIPTS) {
+    const src = path.join(sourceDir, 'core', name);
+    if (!fs.existsSync(src)) throw new Error(`Missing core module in source: core/${name}`);
+    add(`${SCRIPTS_DIR_RELPATH}/${name}`, src, false);
+  }
+
+  // Canonical handshake + loader inside git-handshake skill mirror so both
+  // .agents/skills/git-handshake/scripts/ and .claude/skills/git-handshake/scripts/ work standalone.
+  add(`${sourceRoot}/core/git-handshake/scripts/handshake.sh`, path.join(sourceDir, 'core', 'handshake.sh'), true);
+  add(`${sourceRoot}/core/git-handshake/scripts/config-loader.mjs`, path.join(sourceDir, 'core', 'config-loader.mjs'), false);
+
+  // Skills: core + lenses + optional factories
+  const rulesRelPath = `${sourceRoot}/core/decision-agent/references/rules.md`;
+  let rulesEntry = null;
+  for (const file of collectSourceFiles(sourceDir, 'skills/core')) {
+    const destRel = `${sourceRoot}/core/${file.rel}`;
+    if (destRel === rulesRelPath) {
+      const buf = fs.readFileSync(file.abs);
+      rulesEntry = { destRel, buf, executable: file.executable, sha256: sha256Buffer(buf) };
+      continue;
+    }
+    add(destRel, file.abs, file.executable);
+  }
+
+  for (const file of collectSourceFiles(sourceDir, 'skills/lenses')) {
+    add(`${sourceRoot}/lenses/${file.rel}`, file.abs, file.executable);
+  }
+
+  if (includeFactories) {
+    for (const file of collectSourceFiles(sourceDir, 'skills/factories')) {
+      add(`${sourceRoot}/factories/${file.rel}`, file.abs, file.executable);
+    }
+  }
+
+  entries.sort((a, b) => a.destRel.localeCompare(b.destRel));
+  return { entries, rulesEntry };
+}
+
+function writeOrdinaryFile(rootDir, relPath, buf, executable = false) {
+  assertNoSymlinkAncestors(rootDir, relPath);
+  const abs = path.join(rootDir, relPath);
+  fs.mkdirSync(path.dirname(abs), { recursive: true });
+  const wantMode = executable ? 0o755 : 0o644;
+  if (fs.existsSync(abs)) {
+    const lst = fs.lstatSync(abs);
+    if (lst.isSymbolicLink()) {
+      throw new Error(`Refusing to overwrite symlink: ${relPath}`);
+    }
+    const cur = fs.readFileSync(abs);
+    const curExec = (lst.mode & 0o111) !== 0;
+    if (cur.equals(buf) && curExec === executable) {
+      return false;
+    }
+  }
+  fs.writeFileSync(abs, buf);
+  fs.chmodSync(abs, wantMode);
+  return true;
+}
+
+/**
+ * Vendor ordinary-file scripts, skills, mirrors, and lockfile into a host repository (or verify in check mode).
+ */
+export function syncRepo({
+  cwd = process.cwd(),
+  source = null,
+  pin = null,
+  configPath = null,
+  withFactories = undefined,
+  check = false,
+  force = false,
+} = {}) {
+  const rootDir = path.resolve(cwd);
+  if (!fs.existsSync(rootDir)) {
+    throw new Error(`Target directory does not exist: ${rootDir}`);
+  }
+
+  const resolvedSource = resolveSource({ source, pin });
+  try {
+    const { sourceDir, sourceCommit, pin: resolvedPin } = resolvedSource;
+    const { config } = tryLoadHostConfig(rootDir, configPath);
+    const sourceRoot = assertSafeRelativePath(config.skills.sourceRoot || 'ops/agent-skills', 'skills.sourceRoot');
+    const existingLock = readExistingLock(rootDir);
+
+    const includeFactories = typeof withFactories === 'boolean'
+      ? withFactories
+      : (typeof existingLock?.includeFactories === 'boolean'
+        ? existingLock.includeFactories
+        : Boolean(config.features?.factories));
+
+    const { entries, rulesEntry } = buildManagedPlan({ sourceDir, sourceRoot, includeFactories });
+    const userOwned = [];
+    if (rulesEntry) userOwned.push(rulesEntry.destRel);
+
+    const problems = [];
+    const wrote = [];
+    const preserved = [];
+
+    if (check) {
+      if (!existingLock) {
+        problems.push(`Missing or invalid lockfile: ${LOCKFILE_RELPATH}`);
+      } else {
+        if (existingLock.schemaVersion !== 1) {
+          problems.push(`Unsupported lockfile schemaVersion: ${String(existingLock.schemaVersion)}`);
+        }
+        const lockedFiles = existingLock.managedFiles;
+        if (!lockedFiles || typeof lockedFiles !== 'object' || Array.isArray(lockedFiles)) {
+          problems.push(`Lockfile ${LOCKFILE_RELPATH} missing managedFiles map`);
+        } else {
+          for (const [relPath, meta] of Object.entries(lockedFiles)) {
+            if (!isSafeRelativePath(relPath)) {
+              problems.push(`Unsafe path in lockfile: ${relPath}`);
+              continue;
+            }
+            const abs = path.join(rootDir, relPath);
+            let lst;
+            try {
+              lst = fs.lstatSync(abs);
+            } catch {
+              problems.push(`Missing vendored file: ${relPath}`);
+              continue;
+            }
+            if (lst.isSymbolicLink()) {
+              problems.push(`Vendored path is a symlink (forbidden): ${relPath}`);
+              continue;
+            }
+            if (!lst.isFile()) {
+              problems.push(`Vendored path is not a regular file: ${relPath}`);
+              continue;
+            }
+            const actualHash = sha256Buffer(fs.readFileSync(abs));
+            if (meta?.sha256 && actualHash !== meta.sha256) {
+              problems.push(`Content drift detected: ${relPath}`);
+            }
+            const actualExec = (lst.mode & 0o111) !== 0;
+            if (typeof meta?.executable === 'boolean' && actualExec !== meta.executable) {
+              problems.push(`Mode drift detected (${actualExec ? '0755' : '0644'} != ${meta.executable ? '0755' : '0644'}): ${relPath}`);
+            }
+          }
+        }
+      }
+
+      const skillCheck = syncAgentSkills({ rootDir, configPath, check: true });
+      if (!skillCheck.ok) {
+        problems.push(...skillCheck.problems);
+      }
+
+      return {
+        ok: problems.length === 0,
+        mode: 'check',
+        sourceRoot,
+        includeFactories,
+        sourceCommit,
+        pin: resolvedPin,
+        wrote,
+        preserved,
+        problems,
+      };
+    }
+
+    // Write managed ordinary files.
+    for (const entry of entries) {
+      if (writeOrdinaryFile(rootDir, entry.destRel, entry.buf, entry.executable)) {
+        wrote.push(entry.destRel);
+      }
+    }
+
+    // Write user-owned starter decision-agent rules only if missing or --force.
+    if (rulesEntry) {
+      const rulesAbs = path.join(rootDir, rulesEntry.destRel);
+      assertNoSymlinkAncestors(rootDir, rulesEntry.destRel);
+      if (!fs.existsSync(rulesAbs) || force) {
+        if (writeOrdinaryFile(rootDir, rulesEntry.destRel, rulesEntry.buf, rulesEntry.executable)) {
+          wrote.push(rulesEntry.destRel);
+        }
+      } else {
+        preserved.push(rulesEntry.destRel);
+      }
+    }
+
+    // Build and write host registry.json preserving custom host entries (e.g., domains/*).
+    const sourceRegPath = path.join(sourceDir, 'skills', 'registry.json');
+    const sourceRegistry = JSON.parse(fs.readFileSync(sourceRegPath, 'utf8'));
+    const hostRegRel = `${sourceRoot}/registry.json`;
+    const hostRegAbs = path.join(rootDir, hostRegRel);
+    let existingRegistry = null;
+    if (fs.existsSync(hostRegAbs)) {
+      const lst = fs.lstatSync(hostRegAbs);
+      if (lst.isSymbolicLink()) {
+        throw new Error(`Refusing to overwrite symlink: ${hostRegRel}`);
+      }
+      existingRegistry = JSON.parse(fs.readFileSync(hostRegAbs, 'utf8'));
+    }
+    const mergedRegistry = transformRegistry({
+      sourceRegistry,
+      existingRegistry,
+      sourceRoot,
+      includeFactories,
+    });
+    const regBuf = Buffer.from(`${JSON.stringify(mergedRegistry, null, 2)}\n`, 'utf8');
+    if (writeOrdinaryFile(rootDir, hostRegRel, regBuf, false)) {
+      wrote.push(hostRegRel);
+    }
+
+    // Sync ordinary-file skill mirrors (.agents/skills, .claude/skills).
+    const skillRes = syncAgentSkills({ rootDir, configPath, check: false });
+    wrote.push(...skillRes.wrote);
+    if (!skillRes.ok) {
+      problems.push(...skillRes.problems);
+    }
+
+    // Write lockfile (records managed files only; userOwned & registry.json remain editable).
+    const managedFiles = {};
+    for (const entry of entries) {
+      managedFiles[entry.destRel] = {
+        sha256: entry.sha256,
+        executable: entry.executable,
+      };
+    }
+    const lockData = {
+      schemaVersion: 1,
+      packageVersion: readPackageVersion(sourceDir),
+      sourceCommit,
+      pin: resolvedPin,
+      includeFactories,
+      sourceRoot,
+      scriptsDir: SCRIPTS_DIR_RELPATH,
+      userOwned,
+      managedFiles,
+    };
+    const lockBuf = Buffer.from(`${JSON.stringify(lockData, null, 2)}\n`, 'utf8');
+    if (writeOrdinaryFile(rootDir, LOCKFILE_RELPATH, lockBuf, false)) {
+      wrote.push(LOCKFILE_RELPATH);
+    }
+
+    return {
+      ok: problems.length === 0,
+      mode: 'sync',
+      sourceRoot,
+      includeFactories,
+      sourceCommit,
+      pin: resolvedPin,
+      lockfile: LOCKFILE_RELPATH,
+      wrote,
+      preserved,
+      problems,
+    };
+  } finally {
+    resolvedSource.cleanup();
+  }
+}
+
+function detectGitHubOrigin(cwd) {
+  try {
+    const url = execFileSync('git', ['-C', cwd, 'remote', 'get-url', 'origin'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    const m = url.match(/github\.com[:/]([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/);
+    if (!m) return null;
+    return { owner: m[1], repo: `${m[1]}/${m[2]}` };
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeProjectName(rawName) {
+  const cleaned = String(rawName || '')
+    .trim()
+    .replace(/[^A-Za-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return cleaned || 'my-project';
+}
+
+function gitEnvWithFallbackIdentity(cwd) {
+  const env = { ...process.env };
+  const get = (key) => {
+    try {
+      return execFileSync('git', ['-C', cwd, 'config', '--get', key], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
+    } catch {
+      return '';
+    }
+  };
+  if (!env.GIT_AUTHOR_NAME && !get('user.name')) env.GIT_AUTHOR_NAME = 'ai-workflow';
+  if (!env.GIT_AUTHOR_EMAIL && !get('user.email')) env.GIT_AUTHOR_EMAIL = 'ai-workflow@local';
+  if (!env.GIT_COMMITTER_NAME && !get('user.name')) env.GIT_COMMITTER_NAME = env.GIT_AUTHOR_NAME || 'ai-workflow';
+  if (!env.GIT_COMMITTER_EMAIL && !get('user.email')) env.GIT_COMMITTER_EMAIL = env.GIT_AUTHOR_EMAIL || 'ai-workflow@local';
+  return env;
+}
+
+function branchExists(cwd, branchName) {
+  const res = spawnSync('git', ['-C', cwd, 'show-ref', '--verify', '--quiet', `refs/heads/${branchName}`]);
+  return res.status === 0;
+}
+
+function createOrphanBranch(cwd, branchName, files, message) {
+  const env = gitEnvWithFallbackIdentity(cwd);
+  // Build nested trees using a temporary index file so HEAD and working tree are untouched.
+  const tmpIdx = path.join(os.tmpdir(), `ai-workflow-idx-${process.pid}-${crypto.randomBytes(6).toString('hex')}`);
+  const idxEnv = { ...env, GIT_INDEX_FILE: tmpIdx };
+  try {
+    for (const [relPath, content] of Object.entries(files)) {
+      const hashRes = execFileSync('git', ['-C', cwd, 'hash-object', '-w', '--stdin'], {
+        input: content,
+        encoding: 'utf8',
+        env: idxEnv,
+      }).trim();
+      execFileSync('git', ['-C', cwd, 'update-index', '--add', '--cacheinfo', `100644,${hashRes},${relPath}`], {
+        env: idxEnv,
+      });
+    }
+    const treeHash = execFileSync('git', ['-C', cwd, 'write-tree'], {
+      encoding: 'utf8',
+      env: idxEnv,
+    }).trim();
+    const commitHash = execFileSync('git', ['-C', cwd, 'commit-tree', treeHash, '-m', message], {
+      encoding: 'utf8',
+      env: idxEnv,
+    }).trim();
+    execFileSync('git', ['-C', cwd, 'update-ref', `refs/heads/${branchName}`, commitHash], {
+      env: idxEnv,
+    });
+    return commitHash;
+  } finally {
+    try { fs.unlinkSync(tmpIdx); } catch { /* ignore */ }
+  }
+}
+
+function initLedgers(cwd, config) {
+  const isGit = spawnSync('git', ['-C', cwd, 'rev-parse', '--is-inside-work-tree'], { encoding: 'utf8' });
+  if (isGit.status !== 0) {
+    return { skipped: true, reason: 'Not a Git repository', created: [], existing: [], pushHint: null };
+  }
+  const planIdsBranch = config.branches.planIds || 'plan-ids';
+  const ordersBranch = config.branches.orders || 'work-orders';
+  const created = [];
+  const existing = [];
+
+  if (branchExists(cwd, planIdsBranch)) {
+    existing.push(planIdsBranch);
+  } else {
+    createOrphanBranch(cwd, planIdsBranch, { next_id: '1\n' }, 'Initialize plan-ids ledger');
+    created.push(planIdsBranch);
+  }
+
+  if (branchExists(cwd, ordersBranch)) {
+    existing.push(ordersBranch);
+  } else {
+    createOrphanBranch(
+      cwd,
+      ordersBranch,
+      { 'orders/.gitkeep': '', 'decisions/.gitkeep': '' },
+      'Initialize work-orders ledger',
+    );
+    created.push(ordersBranch);
+  }
+
+  const pushHint = created.length > 0 ? `git push origin ${created.join(' ')}` : null;
+  return { skipped: false, created, existing, pushHint };
+}
+
+/**
+ * Initialize a host repository with config, templates, vendored files, and optional ledger branches.
+ */
+export function initRepo({
+  cwd = process.cwd(),
+  preset = 'minimal',
+  configPath = CONFIG_DEFAULT_RELPATH,
+  source = null,
+  pin = null,
+  withFactories = false,
+  withTemplates = true,
+  initLedgersFlag = false,
+  force = false,
+} = {}) {
+  const rootDir = path.resolve(cwd);
+  if (!VALID_PRESETS.has(preset)) {
+    throw new Error(`Invalid --preset "${preset}". Expected one of: ${Array.from(VALID_PRESETS).join(', ')}`);
+  }
+  const normConfigPath = assertSafeRelativePath(configPath, '--config-path');
+  fs.mkdirSync(rootDir, { recursive: true });
+
+  const resolvedSource = resolveSource({ source, pin });
+  const wrote = [];
+  const preserved = [];
+  let effectiveConfigPath = normConfigPath;
+
+  try {
+    const { sourceDir } = resolvedSource;
+    const targetConfigAbs = path.join(rootDir, normConfigPath);
+
+    // Avoid creating a second ambiguous config file when another candidate already exists.
+    let existingCandidate = null;
+    if (!fs.existsSync(targetConfigAbs) && !force) {
+      for (const cand of CONFIG_CANDIDATE_RELPATHS) {
+        if (cand !== normConfigPath && fs.existsSync(path.join(rootDir, cand))) {
+          existingCandidate = cand;
+          break;
+        }
+      }
+    }
+
+    if (existingCandidate) {
+      effectiveConfigPath = existingCandidate;
+      preserved.push(existingCandidate);
+    } else if (fs.existsSync(targetConfigAbs) && !force) {
+      preserved.push(normConfigPath);
+    } else {
+      assertNoSymlinkAncestors(rootDir, normConfigPath);
+      const presetPath = path.join(sourceDir, 'config', 'examples', `${preset}.json`);
+      if (!fs.existsSync(presetPath)) {
+        throw new Error(`Preset file not found: ${presetPath}`);
+      }
+      const raw = JSON.parse(fs.readFileSync(presetPath, 'utf8'));
+      const configDirPosix = path.posix.dirname(normConfigPath);
+      let schemaRel = path.posix.relative(configDirPosix === '.' ? '' : configDirPosix, SCHEMA_RELPATH);
+      if (!schemaRel.startsWith('./') && !schemaRel.startsWith('../')) schemaRel = `./${schemaRel}`;
+      raw.$schema = schemaRel;
+
+      raw.project = raw.project && typeof raw.project === 'object' ? { ...raw.project } : {};
+      raw.project.name = sanitizeProjectName(path.basename(rootDir));
+
+      const ghOrigin = detectGitHubOrigin(rootDir);
+      if (ghOrigin) {
+        raw.project.owner = ghOrigin.owner;
+        raw.project.repo = ghOrigin.repo;
+      } else {
+        if (typeof raw.project.owner === 'string' && raw.project.owner === 'example-org') {
+          delete raw.project.owner;
+        }
+        if (typeof raw.project.repo === 'string' && raw.project.repo.startsWith('example-org/')) {
+          delete raw.project.repo;
+        }
+      }
+
+      if (raw.skills && Array.isArray(raw.skills.domains)) {
+        raw.skills = {
+          ...raw.skills,
+          domains: raw.skills.domains.filter((d) => d && typeof d.path === 'string' && fs.existsSync(path.join(rootDir, d.path))),
+        };
+      }
+
+      if (raw.features || withFactories) {
+        raw.features = { ...(raw.features || {}), factories: Boolean(withFactories) };
+      }
+
+      const validation = validateConfigObject(raw);
+      if (!validation.ok) {
+        throw new Error(`Generated config failed validation: ${validation.errors.join('; ')}`);
+      }
+      const cfgBuf = Buffer.from(`${JSON.stringify(raw, null, 2)}\n`, 'utf8');
+      if (writeOrdinaryFile(rootDir, normConfigPath, cfgBuf, false)) {
+        wrote.push(normConfigPath);
+      }
+    }
+
+    if (withTemplates) {
+      for (const [srcRel, dstRel] of TEMPLATE_FILES) {
+        const srcAbs = path.join(sourceDir, srcRel);
+        if (!fs.existsSync(srcAbs)) continue;
+        const dstAbs = path.join(rootDir, dstRel);
+        assertNoSymlinkAncestors(rootDir, dstRel);
+        if (fs.existsSync(dstAbs) && !force) {
+          preserved.push(dstRel);
+          continue;
+        }
+        if (writeOrdinaryFile(rootDir, dstRel, fs.readFileSync(srcAbs), false)) {
+          wrote.push(dstRel);
+        }
+      }
+    }
+  } finally {
+    resolvedSource.cleanup();
+  }
+
+  const syncRes = syncRepo({
+    cwd: rootDir,
+    source,
+    pin,
+    configPath: effectiveConfigPath,
+    withFactories: withFactories ? true : undefined,
+    check: false,
+    force,
+  });
+
+  const ledgers = initLedgersFlag
+    ? initLedgers(rootDir, loadConfig({ cwd: rootDir, configPath: effectiveConfigPath, requireExists: true }))
+    : null;
+
+  return {
+    ok: syncRes.ok,
+    configPath: effectiveConfigPath,
+    sourceRoot: syncRes.sourceRoot,
+    includeFactories: syncRes.includeFactories,
+    sourceCommit: syncRes.sourceCommit,
+    pin: syncRes.pin,
+    wrote: [...wrote, ...syncRes.wrote],
+    preserved: [...preserved, ...syncRes.preserved],
+    problems: syncRes.problems,
+    ledgers,
+  };
+}
+
+/**
+ * Run read-only health checks against a host repository.
+ */
+export function doctorRepo({ cwd = process.cwd(), configPath = null } = {}) {
+  const rootDir = path.resolve(cwd);
+  const checks = [];
+  const push = (id, status, message, details = undefined) => {
+    checks.push(details !== undefined ? { id, status, message, details } : { id, status, message });
+  };
+
+  // 1. Node runtime
+  const major = Number.parseInt(process.versions.node.split('.')[0], 10);
+  if (Number.isFinite(major) && major >= 20) {
+    push('runtime.node', 'pass', `Node.js ${process.versions.node} (>=20)`);
+  } else {
+    push('runtime.node', 'fail', `Node.js ${process.versions.node} is below required >=20`);
+  }
+
+  // 2. git availability
+  const gitVer = spawnSync('git', ['--version'], { encoding: 'utf8' });
+  if (gitVer.status === 0) {
+    push('runtime.git', 'pass', gitVer.stdout.trim());
+  } else {
+    push('runtime.git', 'fail', 'git binary is unavailable');
+  }
+
+  // 3. gh availability (optional)
+  const ghVer = spawnSync('gh', ['--version'], { encoding: 'utf8' });
+  if (ghVer.status === 0) {
+    push('runtime.gh', 'pass', ghVer.stdout.split('\n')[0].trim());
+  } else {
+    push('runtime.gh', 'warn', 'gh CLI not installed (optional for local-only checks, required for GitHub PR/Issue operations)');
+  }
+
+  // 4. Config validation & protected floor
+  let config = null;
+  let configValid = false;
+  try {
+    const loaded = loadConfig({ cwd: rootDir, configPath, requireExists: true });
+    const protectedSet = new Set(loaded.paths?.protected ?? []);
+    const missingFloor = BASE_PROTECTED_PATHS.filter((p) => !protectedSet.has(p));
+    if (missingFloor.length > 0) {
+      push('config.valid', 'fail', 'Config is missing BASE_PROTECTED_PATHS entries', missingFloor);
+    } else {
+      config = loaded;
+      configValid = true;
+      push('config.valid', 'pass', `Config valid (default branch: ${loaded.branches.default})`);
+    }
+  } catch (err) {
+    push('config.valid', 'fail', err instanceof Error ? err.message : String(err));
+  }
+
+  const lock = readExistingLock(rootDir);
+  const sourceRoot = config?.skills?.sourceRoot || lock?.sourceRoot || 'ops/agent-skills';
+  const generatedTargets = config?.skills?.generatedTargets || ['.agents/skills', '.claude/skills'];
+  const includeFactories = typeof lock?.includeFactories === 'boolean'
+    ? lock.includeFactories
+    : Boolean(config?.features?.factories);
+
+  // 5. Symlink check
+  const symlinkDirs = Array.from(new Set([SCRIPTS_DIR_RELPATH, '.collab', sourceRoot, ...generatedTargets]));
+  const symlinks = [];
+  for (const dir of symlinkDirs) {
+    symlinks.push(...findSymlinksInTree(rootDir, dir));
+  }
+  if (symlinks.length === 0) {
+    push('symlinks.none', 'pass', 'No symlinks found in managed workflow directories');
+  } else {
+    push('symlinks.none', 'fail', `Forbidden symlinks detected (${symlinks.length})`, symlinks);
+  }
+
+  // 6. Executable bits
+  const requiredExecs = [
+    `${SCRIPTS_DIR_RELPATH}/handshake.sh`,
+    `${SCRIPTS_DIR_RELPATH}/verify-local-ci.sh`,
+    `${sourceRoot}/core/git-handshake/scripts/handshake.sh`,
+    `${generatedTargets[0]}/git-handshake/scripts/handshake.sh`,
+  ];
+  if (includeFactories) {
+    requiredExecs.push(
+      `${sourceRoot}/factories/review-factory/scripts/scan.sh`,
+      `${sourceRoot}/factories/review-factory/scripts/watch.sh`,
+    );
+  }
+  const execProblems = [];
+  for (const rel of requiredExecs) {
+    const abs = path.join(rootDir, rel);
+    let lst;
+    try {
+      lst = fs.lstatSync(abs);
+    } catch {
+      execProblems.push(`missing: ${rel}`);
+      continue;
+    }
+    if (lst.isSymbolicLink()) {
+      execProblems.push(`symlink: ${rel}`);
+    } else if (!lst.isFile()) {
+      execProblems.push(`not a file: ${rel}`);
+    } else if ((lst.mode & 0o111) === 0) {
+      execProblems.push(`not executable: ${rel}`);
+    }
+  }
+  if (execProblems.length === 0) {
+    push('executables.bits', 'pass', `All ${requiredExecs.length} required scripts are present and executable`);
+  } else {
+    push('executables.bits', 'fail', `Executable script check failed (${execProblems.length})`, execProblems);
+  }
+
+  // 7. Skills sync parity
+  try {
+    const regAbs = path.join(rootDir, sourceRoot, 'registry.json');
+    if (!fs.existsSync(regAbs)) {
+      push('skills.sync', 'fail', `Missing skill registry: ${sourceRoot}/registry.json`);
+    } else {
+      const skillRes = syncAgentSkills({ rootDir, configPath: configValid ? configPath : null, check: true });
+      if (skillRes.ok) {
+        push('skills.sync', 'pass', 'Skill registry and generated mirrors are in sync');
+      } else {
+        push('skills.sync', 'fail', `Skill sync issues detected (${skillRes.problems.length})`, skillRes.problems);
+      }
+    }
+  } catch (err) {
+    push('skills.sync', 'fail', err instanceof Error ? err.message : String(err));
+  }
+
+  // 8. Lockfile integrity
+  if (!lock) {
+    push('lockfile.integrity', 'warn', `Lockfile not found (${LOCKFILE_RELPATH}); run \`ai-workflow sync\` to generate`);
+  } else if (lock.schemaVersion !== 1 || !lock.managedFiles || typeof lock.managedFiles !== 'object' || Array.isArray(lock.managedFiles)) {
+    push('lockfile.integrity', 'fail', `Invalid lockfile format in ${LOCKFILE_RELPATH}`);
+  } else {
+    const lockProblems = [];
+    for (const [relPath, meta] of Object.entries(lock.managedFiles)) {
+      if (!isSafeRelativePath(relPath)) {
+        lockProblems.push(`unsafe path: ${relPath}`);
+        continue;
+      }
+      const abs = path.join(rootDir, relPath);
+      let lst;
+      try {
+        lst = fs.lstatSync(abs);
+      } catch {
+        lockProblems.push(`missing: ${relPath}`);
+        continue;
+      }
+      if (lst.isSymbolicLink()) {
+        lockProblems.push(`symlink: ${relPath}`);
+        continue;
+      }
+      if (!lst.isFile()) {
+        lockProblems.push(`not a file: ${relPath}`);
+        continue;
+      }
+      const actualHash = sha256Buffer(fs.readFileSync(abs));
+      if (meta?.sha256 && actualHash !== meta.sha256) {
+        lockProblems.push(`hash mismatch: ${relPath}`);
+      }
+      const actualExec = (lst.mode & 0o111) !== 0;
+      if (typeof meta?.executable === 'boolean' && actualExec !== meta.executable) {
+        lockProblems.push(`mode mismatch: ${relPath}`);
+      }
+    }
+    if (lockProblems.length === 0) {
+      const count = Object.keys(lock.managedFiles).length;
+      push('lockfile.integrity', 'pass', `All ${count} lockfile-tracked files match SHA-256 and mode`);
+    } else {
+      push('lockfile.integrity', 'fail', `Lockfile integrity failed (${lockProblems.length})`, lockProblems);
+    }
+  }
+
+  // 9. Git repository & ledger branches
+  const inGit = spawnSync('git', ['-C', rootDir, 'rev-parse', '--is-inside-work-tree'], { encoding: 'utf8' });
+  if (inGit.status !== 0) {
+    push('git.repo', 'warn', 'Directory is not a Git repository');
+  } else {
+    const defaultBranch = config?.branches?.default || 'main';
+    const ordersBranch = config?.branches?.orders || 'work-orders';
+    const planIdsBranch = config?.branches?.planIds || 'plan-ids';
+    const hasDefault = branchExists(rootDir, defaultBranch);
+    const hasOrders = branchExists(rootDir, ordersBranch);
+    const hasPlanIds = branchExists(rootDir, planIdsBranch);
+    const hasOriginDefault = spawnSync(
+      'git',
+      ['-C', rootDir, 'show-ref', '--verify', '--quiet', `refs/remotes/origin/${defaultBranch}`],
+    ).status === 0;
+    const missingNotes = [];
+    if (!hasDefault) missingNotes.push(`local branch ${defaultBranch}`);
+    if (!hasOriginDefault) missingNotes.push(`remote origin/${defaultBranch}`);
+    if (!hasOrders) missingNotes.push(`ledger ${ordersBranch}`);
+    if (!hasPlanIds) missingNotes.push(`ledger ${planIdsBranch}`);
+    if (missingNotes.length === 0) {
+      push('git.repo', 'pass', `Git repository ready (${defaultBranch}, origin/${defaultBranch}, ${ordersBranch}, ${planIdsBranch})`);
+    } else {
+      push('git.repo', 'warn', `Missing optional/uninitialized refs: ${missingNotes.join(', ')}`);
+    }
+  }
+
+  const fails = checks.filter((c) => c.status === 'fail').length;
+  const warns = checks.filter((c) => c.status === 'warn').length;
+  return { ok: fails === 0, fails, warns, checks };
+}
+
+function formatHelp() {
+  return `ai-workflow — cross-model Git-native AI collaboration CLI
+
+Usage:
+  ai-workflow init   [options]
+  ai-workflow sync   [options]
+  ai-workflow doctor [options]
+  ai-workflow --help | --version
+
+init options:
+  --cwd <dir>            Target repository directory (default: cwd)
+  --preset <name>        minimal | node-ts | python | go (default: minimal)
+  --config-path <path>   Relative config path (default: .collab/config.json)
+  --source <path>        Source ai-workflow directory (default: installed package)
+  --pin <ref>            Pin vendoring snapshot to a Git tag or commit SHA in --source
+  --with-factories       Include optional polling-mode builder/review factory skills
+  --no-templates         Skip scaffolding AGENTS.md, CLAUDE.md, GEMINI.md, docs/work-order-template.md
+  --init-ledgers         Create local orphan plan-ids and work-orders branches if missing
+  --force                Overwrite existing config, templates, and starter rules.md
+  --json                 Emit JSON output
+
+sync options:
+  --cwd <dir>            Target repository directory (default: cwd)
+  --source <path>        Source ai-workflow directory (default: installed package)
+  --pin <ref>            Pin vendoring snapshot to a Git tag or commit SHA in --source
+  --config <path>        Explicit config file path
+  --with-factories       Include optional factory skills
+  --no-factories         Exclude optional factory skills
+  --check                Verify lockfile & skill mirrors without writing files
+  --force                Overwrite user-owned starter decision-agent rules.md
+  --json                 Emit JSON output
+
+doctor options:
+  --cwd <dir>            Target repository directory (default: cwd)
+  --config <path>        Explicit config file path
+  --json                 Emit JSON output
+`;
+}
+
+export function parseArgs(argv) {
+  const args = [...argv];
+  if (args.length === 0 || args[0] === '--help' || args[0] === '-h' || args[0] === 'help') {
+    return { command: 'help', opts: {} };
+  }
+  if (args[0] === '--version' || args[0] === '-v') {
+    return { command: 'version', opts: {} };
+  }
+  const command = args.shift();
+  if (!['init', 'sync', 'doctor'].includes(command)) {
+    throw new Error(`Unknown command: ${command}. Expected init, sync, or doctor.`);
+  }
+  const opts = { cwd: process.cwd(), json: false };
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === '--help' || arg === '-h') return { command: 'help', opts: {} };
+    if (arg === '--json') opts.json = true;
+    else if (arg === '--force') opts.force = true;
+    else if (arg === '--check') opts.check = true;
+    else if (arg === '--with-factories') opts.withFactories = true;
+    else if (arg === '--no-factories') opts.withFactories = false;
+    else if (arg === '--no-templates') opts.withTemplates = false;
+    else if (arg === '--init-ledgers') opts.initLedgersFlag = true;
+    else if (arg === '--cwd' && args[i + 1]) { opts.cwd = args[i + 1]; i += 1; }
+    else if (arg === '--preset' && args[i + 1]) { opts.preset = args[i + 1]; i += 1; }
+    else if (arg === '--config-path' && args[i + 1]) { opts.configPath = args[i + 1]; i += 1; }
+    else if (arg === '--config' && args[i + 1]) { opts.configPath = args[i + 1]; i += 1; }
+    else if (arg === '--source' && args[i + 1]) { opts.source = args[i + 1]; i += 1; }
+    else if (arg === '--pin' && args[i + 1]) { opts.pin = args[i + 1]; i += 1; }
+    else throw new Error(`Unknown or incomplete option: ${arg}`);
+  }
+  return { command, opts };
+}
+
+export function runCli(argv, io = { out: (s) => console.log(s), err: (s) => console.error(s) }) {
+  const { command, opts } = parseArgs(argv);
+  if (command === 'help') {
+    io.out(formatHelp().trimEnd());
+    return 0;
+  }
+  if (command === 'version') {
+    io.out(readPackageVersion());
+    return 0;
+  }
+  if (command === 'init') {
+    const res = initRepo({
+      cwd: opts.cwd,
+      preset: opts.preset ?? 'minimal',
+      configPath: opts.configPath ?? CONFIG_DEFAULT_RELPATH,
+      source: opts.source ?? null,
+      pin: opts.pin ?? null,
+      withFactories: Boolean(opts.withFactories),
+      withTemplates: opts.withTemplates !== false,
+      initLedgersFlag: Boolean(opts.initLedgersFlag),
+      force: Boolean(opts.force),
+    });
+    if (opts.json) {
+      io.out(JSON.stringify(res, null, 2));
+    } else {
+      io.out(`Initialized ai-workflow (config: ${res.configPath}, sourceRoot: ${res.sourceRoot}, factories: ${res.includeFactories ? 'on' : 'off'})`);
+      io.out(`Wrote ${res.wrote.length} file(s); preserved ${res.preserved.length} existing file(s).`);
+      if (res.ledgers?.pushHint) {
+        io.out(`Created local ledger branch(es): ${res.ledgers.created.join(', ')}`);
+        io.out(`To publish them: ${res.ledgers.pushHint}`);
+      }
+      if (!res.ok) {
+        for (const p of res.problems) io.err(`ERROR: ${p}`);
+      }
+    }
+    return res.ok ? 0 : 1;
+  }
+  if (command === 'sync') {
+    const res = syncRepo({
+      cwd: opts.cwd,
+      source: opts.source ?? null,
+      pin: opts.pin ?? null,
+      configPath: opts.configPath ?? null,
+      withFactories: opts.withFactories,
+      check: Boolean(opts.check),
+      force: Boolean(opts.force),
+    });
+    if (opts.json) {
+      io.out(JSON.stringify(res, null, 2));
+    } else if (res.mode === 'check') {
+      if (res.ok) io.out('SYNC_OK');
+      else for (const p of res.problems) io.err(`DRIFT: ${p}`);
+    } else {
+      io.out(`Synced ai-workflow (sourceRoot: ${res.sourceRoot}, factories: ${res.includeFactories ? 'on' : 'off'}, wrote: ${res.wrote.length}, preserved: ${res.preserved.length})`);
+      if (!res.ok) for (const p of res.problems) io.err(`ERROR: ${p}`);
+    }
+    return res.ok ? 0 : 1;
+  }
+  if (command === 'doctor') {
+    const res = doctorRepo({ cwd: opts.cwd, configPath: opts.configPath ?? null });
+    if (opts.json) {
+      io.out(JSON.stringify(res, null, 2));
+    } else {
+      for (const c of res.checks) {
+        const tag = c.status === 'pass' ? 'PASS' : c.status === 'warn' ? 'WARN' : 'FAIL';
+        io.out(`[${tag}] ${c.id}: ${c.message}`);
+        if (Array.isArray(c.details)) {
+          for (const d of c.details) io.out(`       - ${d}`);
+        }
+      }
+      io.out(res.ok ? `DOCTOR_OK (${res.warns} warning(s))` : `DOCTOR_FAIL (${res.fails} failure(s), ${res.warns} warning(s))`);
+    }
+    return res.ok ? 0 : 1;
+  }
+  return 1;
+}
+
+const isEntrypoint = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+if (isEntrypoint) {
+  try {
+    process.exitCode = runCli(process.argv.slice(2));
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exitCode = 1;
+  }
+}
