@@ -221,9 +221,26 @@ function validatePinRef(pin) {
   return pin;
 }
 
-function resolveOwnGitTopLevel(dir) {
+const GIT_REPO_ENV_VARS = Object.freeze([
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_COMMON_DIR',
+  'GIT_INDEX_FILE',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_PREFIX',
+]);
+
+function cleanGitEnv(baseEnv = process.env) {
+  const env = { ...baseEnv };
+  for (const key of GIT_REPO_ENV_VARS) delete env[key];
+  return env;
+}
+
+function resolveOwnGitTopLevel(dir, gitEnv = cleanGitEnv()) {
   const res = spawnSync('git', ['-C', dir, 'rev-parse', '--show-toplevel'], {
     encoding: 'utf8',
+    env: gitEnv,
     stdio: ['ignore', 'pipe', 'ignore'],
   });
   if (res.status !== 0) return null;
@@ -241,26 +258,45 @@ function resolveSource({ source = null, pin = null } = {}) {
   if (!fs.existsSync(rawSource)) {
     throw new Error(`Source directory does not exist: ${rawSource}`);
   }
-  const ownGitTop = resolveOwnGitTopLevel(rawSource);
+  const gitEnv = cleanGitEnv();
 
   if (pin !== null) {
     const validPin = validatePinRef(pin);
-    if (!ownGitTop) {
-      throw new Error(`Unable to resolve --pin "${validPin}" in ${rawSource}: directory is not a Git repository root`);
-    }
     let sourceCommit;
     try {
-      sourceCommit = execFileSync('git', ['-C', ownGitTop, 'rev-parse', '--verify', `${validPin}^{commit}`], {
+      sourceCommit = execFileSync('git', ['-C', rawSource, 'rev-parse', '--verify', `${validPin}^{commit}`], {
         encoding: 'utf8',
+        env: gitEnv,
         stdio: ['ignore', 'pipe', 'pipe'],
       }).trim();
     } catch (err) {
       throw new Error(`Unable to resolve --pin "${validPin}" in ${rawSource}: ${err.stderr?.toString().trim() || err.message}`);
     }
 
+    let showPrefix = '';
+    try {
+      showPrefix = execFileSync('git', ['-C', rawSource, 'rev-parse', '--show-prefix'], {
+        encoding: 'utf8',
+        env: gitEnv,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }).replace(/\r?\n$/, '');
+    } catch (err) {
+      throw new Error(`Unable to resolve source path prefix for --pin "${validPin}" in ${rawSource}: ${err.stderr?.toString().trim() || err.message}`);
+    }
+
+    const pkgTreePath = `${sourceCommit}:${showPrefix}package.json`;
+    const pkgCheck = spawnSync('git', ['-C', rawSource, 'cat-file', '-e', pkgTreePath], {
+      env: gitEnv,
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+    if (pkgCheck.status !== 0) {
+      throw new Error(`Unable to resolve --pin "${validPin}" in ${rawSource}: ${showPrefix}package.json not found in commit ${sourceCommit}`);
+    }
+
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-workflow-pin-'));
     try {
-      const archive = spawnSync('git', ['-C', ownGitTop, 'archive', '--format=tar', sourceCommit], {
+      const archive = spawnSync('git', ['-C', rawSource, 'archive', '--format=tar', sourceCommit], {
+        env: gitEnv,
         maxBuffer: 128 * 1024 * 1024,
       });
       if (archive.status !== 0) {
@@ -290,10 +326,12 @@ function resolveSource({ source = null, pin = null } = {}) {
   }
 
   let sourceCommit = null;
+  const ownGitTop = resolveOwnGitTopLevel(rawSource, gitEnv);
   if (ownGitTop) {
     try {
       sourceCommit = execFileSync('git', ['-C', ownGitTop, 'rev-parse', '--verify', 'HEAD'], {
         encoding: 'utf8',
+        env: gitEnv,
         stdio: ['ignore', 'pipe', 'ignore'],
       }).trim() || null;
     } catch {
@@ -368,7 +406,11 @@ function getMandatoryManagedPaths({ sourceRoot, includeFactories }) {
   return Array.from(new Set(paths)).sort();
 }
 
+const MANAGED_FACTORY_SKILL_NAMES = Object.freeze(['builder-factory', 'review-factory']);
+const MANAGED_FACTORY_SKILL_NAME_SET = new Set(MANAGED_FACTORY_SKILL_NAMES);
+
 function detectHostFactoryState(rootDir, sourceRoot) {
+  const managedPaths = new Set(MANAGED_FACTORY_SKILL_NAMES.map((name) => `${sourceRoot}/factories/${name}`));
   let hasRegistryFactories = false;
   const regRel = `${sourceRoot}/registry.json`;
   const regStat = lstatNoSymlinkAncestors(rootDir, regRel);
@@ -376,12 +418,25 @@ function detectHostFactoryState(rootDir, sourceRoot) {
     try {
       const reg = JSON.parse(fs.readFileSync(regStat.abs, 'utf8'));
       const factorySkills = Array.isArray(reg?.skills)
-        ? reg.skills.filter(
-          (s) => s && (s.group === 'factories' || (typeof s.source === 'string' && s.source.startsWith(`${sourceRoot}/factories/`))),
-        )
+        ? reg.skills.filter((s) => {
+          if (!s || typeof s !== 'object') return false;
+          if (typeof s.name === 'string' && MANAGED_FACTORY_SKILL_NAME_SET.has(s.name)) return true;
+          if (typeof s.source === 'string') {
+            for (const managedPath of managedPaths) {
+              if (s.source === managedPath || s.source.startsWith(`${managedPath}/`)) return true;
+            }
+          }
+          return false;
+        })
         : [];
       const skeletonFactories = Array.isArray(reg?.skeletonRules?.factories)
-        ? reg.skeletonRules.factories
+        ? reg.skeletonRules.factories.filter((p) => {
+          if (typeof p !== 'string') return false;
+          for (const managedPath of managedPaths) {
+            if (p === managedPath || p.startsWith(`${managedPath}/`)) return true;
+          }
+          return false;
+        })
         : [];
       hasRegistryFactories = factorySkills.length > 0 || skeletonFactories.length > 0;
     } catch {
@@ -390,15 +445,27 @@ function detectHostFactoryState(rootDir, sourceRoot) {
   }
 
   let hasFactoriesDir = false;
-  const factoriesDirRel = `${sourceRoot}/factories`;
-  const dirStat = lstatNoSymlinkAncestors(rootDir, factoriesDirRel);
-  if (dirStat.state === 'symlink') {
-    hasFactoriesDir = true;
-  } else if (dirStat.state === 'exists' && dirStat.lst.isDirectory()) {
-    try {
-      hasFactoriesDir = fs.readdirSync(dirStat.abs).length > 0;
-    } catch {
+  for (const name of MANAGED_FACTORY_SKILL_NAMES) {
+    const dirStat = lstatNoSymlinkAncestors(rootDir, `${sourceRoot}/factories/${name}`);
+    if (dirStat.state === 'symlink') {
       hasFactoriesDir = true;
+      break;
+    }
+    if (dirStat.state === 'exists') {
+      if (dirStat.lst.isDirectory()) {
+        try {
+          if (fs.readdirSync(dirStat.abs).length > 0) {
+            hasFactoriesDir = true;
+            break;
+          }
+        } catch {
+          hasFactoriesDir = true;
+          break;
+        }
+      } else {
+        hasFactoriesDir = true;
+        break;
+      }
     }
   }
 

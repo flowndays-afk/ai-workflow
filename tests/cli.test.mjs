@@ -1068,3 +1068,142 @@ test('cli rejects stripped factory inventory ([3-F3]) and normalizes sourceRoot 
     assert.equal(JSON.parse(docCheck.stdout).checks.find((c) => c.id === 'lockfile.integrity').status, 'pass');
   }
 });
+
+test('cli supports pinned tracked subdirectory sources and rejects pinned ignored node_modules copy ([3-F5])', (t) => {
+  const tmpBase = makeTempDir('aiwf-subdir-pin-');
+  t.after(() => fs.rmSync(tmpBase, { recursive: true, force: true }));
+
+  const monoDir = path.join(tmpBase, 'mono');
+  fs.mkdirSync(monoDir, { recursive: true });
+  initGitRepo(monoDir, 'sha1');
+  const subDir = path.join(monoDir, 'tools', 'aw');
+  fs.cpSync(REPO_ROOT, subDir, {
+    recursive: true,
+    filter: (p) => path.basename(p) !== '.git',
+  });
+  execFileSync('git', ['-C', monoDir, 'add', '.']);
+  execFileSync('git', ['-C', monoDir, 'commit', '-m', 'add aw under tools/aw'], { stdio: 'ignore' });
+  execFileSync('git', ['-C', monoDir, 'tag', 'rel1']);
+
+  const hostDir = path.join(tmpBase, 'host');
+  fs.mkdirSync(hostDir, { recursive: true });
+  initGitRepo(hostDir, 'sha1');
+
+  assert.equal(runCli(['init', '--cwd', hostDir, '--source', subDir, '--pin', 'rel1']).status, 0);
+  assert.equal(runCli(['sync', '--cwd', hostDir, '--source', subDir, '--pin', 'rel1']).status, 0);
+  assert.equal(runCli(['sync', '--cwd', hostDir, '--source', subDir, '--pin', 'rel1', '--check']).status, 0);
+
+  // Unrelated commit in monorepo does not break plain sync --check against the pinned tracked subdir.
+  fs.writeFileSync(path.join(monoDir, 'OTHER.md'), '# unrelated\n');
+  execFileSync('git', ['-C', monoDir, 'add', 'OTHER.md']);
+  execFileSync('git', ['-C', monoDir, 'commit', '-m', 'unrelated change'], { stdio: 'ignore' });
+  const plainCheck = runCli(['sync', '--cwd', hostDir, '--source', subDir, '--check']);
+  assert.equal(plainCheck.status, 0, plainCheck.stderr || plainCheck.stdout);
+  assert.match(plainCheck.stdout, /^SYNC_OK$/m);
+
+  // Ignored node_modules copy with a pinned lockfile must report VERSION_MISMATCH (package.json not in commit).
+  const nmHost = path.join(tmpBase, 'nm-host');
+  fs.mkdirSync(nmHost, { recursive: true });
+  initGitRepo(nmHost, 'sha1');
+  fs.writeFileSync(path.join(nmHost, '.gitignore'), 'node_modules/\n');
+  execFileSync('git', ['-C', nmHost, 'add', '.gitignore']);
+  execFileSync('git', ['-C', nmHost, 'commit', '-m', 'ignore node_modules'], { stdio: 'ignore' });
+  const nmPkg = path.join(nmHost, 'node_modules', 'ai-workflow');
+  fs.cpSync(REPO_ROOT, nmPkg, {
+    recursive: true,
+    filter: (p) => path.basename(p) !== '.git',
+  });
+  const nmCli = path.join(nmPkg, 'bin', 'cli.mjs');
+  const runNmCli = (args) => spawnSync(process.execPath, [nmCli, ...args], { cwd: nmHost, encoding: 'utf8' });
+  assert.equal(runNmCli(['init', '--cwd', nmHost]).status, 0);
+  const nmLockPath = path.join(nmHost, '.collab/ai-workflow.lock.json');
+  const nmLock = JSON.parse(fs.readFileSync(nmLockPath, 'utf8'));
+  nmLock.pin = 'HEAD';
+  nmLock.sourceCommit = execFileSync('git', ['-C', nmHost, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  fs.writeFileSync(nmLockPath, `${JSON.stringify(nmLock, null, 2)}\n`);
+  const nmPinnedCheck = runNmCli(['sync', '--cwd', nmHost, '--check', '--json']);
+  assert.equal(nmPinnedCheck.status, 1);
+  const nmPinnedJson = JSON.parse(nmPinnedCheck.stdout);
+  assert.match(nmPinnedJson.versionMismatches.join('\n'), /Pin mismatch:.*package\.json not found/);
+});
+
+test('cli allows custom host skills under factories/ ([3-F6]) while still rejecting stripped managed factories', (t) => {
+  const tmpBase = makeTempDir('aiwf-custom-factory-');
+  t.after(() => fs.rmSync(tmpBase, { recursive: true, force: true }));
+
+  const hostDir = path.join(tmpBase, 'host');
+  fs.mkdirSync(hostDir, { recursive: true });
+  initGitRepo(hostDir, 'sha1');
+  assert.equal(runCli(['init', '--cwd', hostDir]).status, 0);
+
+  const customDir = path.join(hostDir, 'ops/agent-skills/factories/my-factory');
+  fs.mkdirSync(customDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(customDir, 'SKILL.md'),
+    '---\nname: my-factory\ndescription: Custom host factory skill\n---\n\n# My Factory\n',
+  );
+  const regPath = path.join(hostDir, 'ops/agent-skills/registry.json');
+  for (const group of ['factories', 'custom']) {
+    const reg = JSON.parse(fs.readFileSync(regPath, 'utf8'));
+    reg.skills = reg.skills.filter((s) => s.name !== 'my-factory');
+    reg.skills.push({
+      name: 'my-factory',
+      group,
+      source: 'ops/agent-skills/factories/my-factory',
+      manualOnly: false,
+      mirrorTargets: ['.agents/skills/my-factory', '.claude/skills/my-factory'],
+      pointerTargets: [],
+    });
+    fs.writeFileSync(regPath, `${JSON.stringify(reg, null, 2)}\n`);
+    assert.equal(runCli(['sync', '--cwd', hostDir]).status, 0);
+    const sc = runCli(['sync', '--cwd', hostDir, '--check']);
+    assert.equal(sc.status, 0, sc.stderr || sc.stdout);
+    const dc = runCli(['doctor', '--cwd', hostDir]);
+    assert.equal(dc.status, 0, dc.stdout || dc.stderr);
+  }
+
+  // Stripping managed factory entries while custom my-factory is also present must still fail both commands.
+  assert.equal(runCli(['sync', '--cwd', hostDir, '--with-factories']).status, 0);
+  const lockPath = path.join(hostDir, '.collab/ai-workflow.lock.json');
+  const lock = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+  lock.includeFactories = false;
+  for (const key of Object.keys(lock.managedFiles)) {
+    if (key.includes('/factories/')) delete lock.managedFiles[key];
+  }
+  fs.writeFileSync(lockPath, `${JSON.stringify(lock, null, 2)}\n`);
+  const strippedSync = runCli(['sync', '--cwd', hostDir, '--check', '--json']);
+  assert.equal(strippedSync.status, 1);
+  assert.match(JSON.parse(strippedSync.stdout).integrityProblems.join('\n'), /Factory inventory mismatch/);
+  const strippedDoc = JSON.parse(runCli(['doctor', '--cwd', hostDir, '--json']).stdout);
+  assert.equal(strippedDoc.checks.find((c) => c.id === 'lockfile.integrity').status, 'fail');
+});
+
+test('cli sync --check ignores enclosing GIT_DIR hook env vars for both unpinned and pinned sources ([3-F7])', (t) => {
+  const tmpBase = makeTempDir('aiwf-git-dir-env-');
+  t.after(() => fs.rmSync(tmpBase, { recursive: true, force: true }));
+
+  const hostDir = path.join(tmpBase, 'host');
+  fs.mkdirSync(hostDir, { recursive: true });
+  initGitRepo(hostDir, 'sha1');
+  const hookEnv = {
+    GIT_DIR: path.join(hostDir, '.git'),
+    GIT_WORK_TREE: hostDir,
+  };
+
+  assert.equal(runCli(['init', '--cwd', hostDir, '--source', REPO_ROOT]).status, 0);
+  const unpinnedCheck = runCli(['sync', '--cwd', hostDir, '--source', REPO_ROOT, '--check'], REPO_ROOT, hookEnv);
+  assert.equal(unpinnedCheck.status, 0, unpinnedCheck.stderr || unpinnedCheck.stdout);
+  assert.match(unpinnedCheck.stdout, /^SYNC_OK$/m);
+
+  const pinnedHost = path.join(tmpBase, 'pinned-host');
+  fs.mkdirSync(pinnedHost, { recursive: true });
+  initGitRepo(pinnedHost, 'sha1');
+  const pinnedHookEnv = {
+    GIT_DIR: path.join(pinnedHost, '.git'),
+    GIT_WORK_TREE: pinnedHost,
+  };
+  assert.equal(runCli(['init', '--cwd', pinnedHost, '--source', REPO_ROOT, '--pin', 'HEAD']).status, 0);
+  const pinnedCheck = runCli(['sync', '--cwd', pinnedHost, '--source', REPO_ROOT, '--check'], REPO_ROOT, pinnedHookEnv);
+  assert.equal(pinnedCheck.status, 0, pinnedCheck.stderr || pinnedCheck.stdout);
+  assert.match(pinnedCheck.stdout, /^SYNC_OK$/m);
+});
