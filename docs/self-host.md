@@ -95,3 +95,7 @@ When executing the local gate, `scripts/self-host.mjs` distinguishes **testing c
    node "$SH_TMP/self-host.mjs" verify-pin --cwd "$PWD" --pin "$SELF_HOST_PIN" --base origin/main
    ```
 3. Continue running `run` and `gate` via `node "$SH_TMP/self-host.mjs"`. Revert any problematic PR through normal review on `main` without rewriting ledger history (`work-orders` / `plan-ids`).
+
+## Acceptance Drill & Release Checklist
+
+The automated two-client recovery drill lives in `tests/self-host-e2e.test.mjs` (backed by `tests/helpers/self-host.mjs`) and exercises the full lifecycle (`claim-id`, `order-post`, `order-take`, `order-start`, `READY:1`, `FIX:1`, `READY:2`, `PASS`, trial verification, manual fixture merge, and `order-reconcile-done`) plus negative checks on both SHA-1 and SHA-256 disposable bare origins. See [docs/self-host-acceptance.md](self-host-acceptance.md) for the recorded commands, fixture results, Milestone A (`v0.1.1`) release checklist, and separate operator sign-off section.
