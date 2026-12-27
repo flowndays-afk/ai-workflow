@@ -658,3 +658,319 @@ for (const objectFormat of ['sha1', 'sha256']) {
     assert.equal(tamperedSrc.ev.buildReason, 'untracked-files' === tamperedSrc.ev.buildReason ? 'untracked-files' : 'dirty-worktree');
   });
 }
+
+for (const objectFormat of ['sha1', 'sha256']) {
+  const baseOid = objectFormat === 'sha256' ? SHA256_BASE : SHA1_BASE;
+  const candOid = objectFormat === 'sha256' ? SHA256_CAND : SHA1_CAND;
+  const altOid = objectFormat === 'sha256' ? SHA256_ALT : SHA1_ALT;
+
+  test(`FIX:1 [9-F1] planner rejects named-branch MERGE_HEAD OID mismatch and refs/* branch names (${objectFormat})`, () => {
+    const namedMismatch = planVerification(makePlanInput(objectFormat, {
+      baseCommit: baseOid,
+      candidateCommit: candOid,
+      currentBranch: 'feat/named',
+      candidateBranch: 'feat/named',
+      mergeHeadCommit: candOid,
+      originCandidateCommit: altOid,
+    }));
+    assert.equal(namedMismatch.runBuild, true);
+    assert.equal(namedMismatch.buildReason, 'candidate-oid-mismatch');
+
+    const namedMissingOrigin = planVerification(makePlanInput(objectFormat, {
+      baseCommit: baseOid,
+      candidateCommit: candOid,
+      currentBranch: 'feat/named',
+      candidateBranch: 'feat/named',
+      mergeHeadCommit: candOid,
+      originCandidateCommit: null,
+    }));
+    assert.equal(namedMissingOrigin.runBuild, true);
+    assert.equal(namedMissingOrigin.buildReason, 'candidate-oid-mismatch');
+
+    const refsCur = planVerification(makePlanInput(objectFormat, {
+      baseCommit: baseOid,
+      candidateCommit: candOid,
+      currentBranch: 'refs/foo',
+      currentBranchValid: true,
+      candidateBranch: 'refs/foo',
+      candidateBranchValid: true,
+    }));
+    assert.equal(refsCur.runBuild, true);
+    assert.equal(refsCur.buildReason, 'protected-or-invalid-branch');
+
+    const refsCand = planVerification(makePlanInput(objectFormat, {
+      baseCommit: baseOid,
+      candidateCommit: candOid,
+      currentBranch: '',
+      candidateBranch: 'refs/foo',
+      candidateBranchValid: true,
+      mergeHeadCommit: candOid,
+      originCandidateCommit: candOid,
+    }));
+    assert.equal(refsCand.runBuild, true);
+    assert.equal(refsCand.buildReason, 'missing-or-protected-candidate');
+  });
+
+  test(`FIX:1 [9-F1..9-F6] shell-level verification regressions (${objectFormat})`, (t) => {
+    const tmp = makeTempDir(t, `ai-wf-fix1-${objectFormat}-`);
+    const remote = path.join(tmp, 'remote.git');
+    const work = path.join(tmp, 'work');
+    git(tmp, 'init', '--bare', `--object-format=${objectFormat}`, '-b', 'main', remote);
+    fs.mkdirSync(work, { recursive: true });
+    git(work, 'init', `--object-format=${objectFormat}`, '-b', 'main');
+    git(work, 'config', 'user.email', 'test@example.com');
+    git(work, 'config', 'user.name', 'Test User');
+    git(work, 'remote', 'add', 'origin', remote);
+
+    const copyInto = (srcRel, dstRel, exec = false) => {
+      const dst = path.join(work, dstRel);
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      fs.copyFileSync(path.join(REPO_ROOT, srcRel), dst);
+      fs.chmodSync(dst, exec ? 0o755 : 0o644);
+    };
+    copyInto('core/handshake.sh', 'core/handshake.sh', true);
+    copyInto('core/verify-local-ci.sh', 'core/verify-local-ci.sh', true);
+    copyInto('core/config-loader.mjs', 'core/config-loader.mjs', false);
+    copyInto('core/review-carryover.mjs', 'core/review-carryover.mjs', false);
+    copyInto('packages/contracts/index.mjs', 'packages/contracts/index.mjs', false);
+    copyInto('packages/verification/index.mjs', 'packages/verification/index.mjs', false);
+
+    const testAllLog = path.join(tmp, 'hs-test-all.txt');
+    const cfg = {
+      schemaVersion: 1,
+      project: { name: 'fix1-app', timezone: 'UTC' },
+      branches: { default: 'main', release: 'prod', orders: 'work-orders', planIds: 'plan-ids' },
+      agents: { allowed: ['claude', 'codex', 'antigravity'] },
+      paths: { docsOnly: ['README.md', 'docs/**/*.md'] },
+      ci: {
+        mode: 'local',
+        localGateCommand: `node -e "require('node:fs').writeFileSync('${testAllLog}', process.env.HS_TEST_ALL === undefined ? 'unset' : process.env.HS_TEST_ALL);"`,
+        buildCommand: 'node -e "console.error(\'BUILD_EXECUTED\'); process.exit(7);"',
+        lockfilePath: null,
+        installedLockfilePath: null,
+      },
+    };
+    fs.mkdirSync(path.join(work, '.collab'), { recursive: true });
+    fs.writeFileSync(path.join(work, '.collab/config.json'), JSON.stringify(cfg, null, 2));
+    fs.writeFileSync(path.join(work, 'README.md'), '# Fix1\n');
+    git(work, 'add', '.');
+    git(work, 'commit', '-m', 'ancestor base');
+    const ancestorSha = git(work, 'rev-parse', 'HEAD');
+
+    // Create a second commit on main so ancestorSha is strictly contained in main ([9-F4]).
+    fs.appendFileSync(path.join(work, 'README.md'), 'main advance\n');
+    git(work, 'add', 'README.md');
+    git(work, 'commit', '-m', 'advance main');
+    git(work, 'push', '-u', 'origin', 'main');
+    const mainSha = git(work, 'rev-parse', 'origin/main');
+
+    const runDirect = (extraEnv = {}) => {
+      const env = { ...process.env, ...extraEnv };
+      for (const k of ['HS_CONFIG_LOADER', 'HS_CONFIG_REF', 'HS_VERIFICATION_MODULE', 'HS_BASE_COMMIT', 'HS_CANDIDATE_COMMIT', 'HS_CANDIDATE_BRANCH', 'HS_EVIDENCE_OUT', 'HS_TEST_ALL']) {
+        if (!(k in extraEnv)) delete env[k];
+      }
+      return spawnSync('sh', [path.join(work, 'core/verify-local-ci.sh')], { cwd: work, env, encoding: 'utf8' });
+    };
+
+    const runHs = (args, extraEnv = {}) => {
+      const env = { ...process.env };
+      for (const k of ['HS_AGENT', 'HS_ROLE', 'HS_CLAIM', 'HS_CONFIG_LOADER', 'HS_CONFIG_REF', 'HS_VERIFICATION_MODULE', 'HS_TEST_ALL', 'HS_EVIDENCE_OUT']) {
+        delete env[k];
+      }
+      Object.assign(env, extraEnv);
+      return spawnSync('sh', [path.join(work, 'core/handshake.sh'), ...args], { cwd: work, env, encoding: 'utf8' });
+    };
+
+    // [9-F1] A: named branch checked out at base merging a docs-only hotfix with HS_CANDIDATE_BRANCH=feat/named.
+    git(work, 'checkout', '-b', 'hotfix/f1-doc', 'main');
+    fs.appendFileSync(path.join(work, 'README.md'), 'hotfix doc\n');
+    git(work, 'add', 'README.md');
+    git(work, 'commit', '-m', 'docs hotfix');
+    git(work, 'push', 'origin', 'hotfix/f1-doc');
+    const hotfixSha = git(work, 'rev-parse', 'origin/hotfix/f1-doc');
+
+    git(work, 'checkout', '-b', 'feat/named', 'main');
+    git(work, 'push', 'origin', 'feat/named');
+    execFileSync('git', ['merge', '--no-commit', '--no-ff', hotfixSha], { cwd: work, stdio: 'ignore' });
+    const f1aRes = runDirect({ HS_CANDIDATE_BRANCH: 'feat/named' });
+    assert.equal(f1aRes.status, 7, f1aRes.stdout + f1aRes.stderr);
+    assert.match(f1aRes.stdout + f1aRes.stderr, /BUILD_EXECUTED/);
+    execFileSync('git', ['merge', '--abort'], { cwd: work, stdio: 'ignore' });
+    git(work, 'checkout', 'main');
+
+    // [9-F1] B: current branch literally named refs/foo with a docs-only commit.
+    git(work, 'checkout', '-b', 'refs/foo', 'main');
+    fs.appendFileSync(path.join(work, 'README.md'), 'refs/foo doc\n');
+    git(work, 'add', 'README.md');
+    git(work, 'commit', '-m', 'refs/foo docs');
+    const f1bRes = runDirect();
+    assert.equal(f1bRes.status, 7, f1bRes.stdout + f1bRes.stderr);
+    assert.match(f1bRes.stdout + f1bRes.stderr, /BUILD_EXECUTED/);
+    git(work, 'checkout', 'main');
+
+    // [9-F2]: HS_TEST_ALL reaches gate command for unset, 0, and 1.
+    for (const [val, expected] of [[undefined, 'unset'], ['0', '0'], ['1', '1']]) {
+      const env = val === undefined ? {} : { HS_TEST_ALL: val };
+      runDirect(env);
+      assert.equal(fs.readFileSync(testAllLog, 'utf8'), expected, `HS_TEST_ALL=${String(val)}`);
+    }
+
+    // [9-F4]: candidate already contained in main (Already up to date, no MERGE_HEAD) passes and binds to candidate SHA.
+    git(work, 'push', 'origin', `${ancestorSha}:refs/heads/feat/merged`);
+    const cfgPassBuild = { ...cfg, ci: { ...cfg.ci, buildCommand: 'node -e "process.exit(0);"' } };
+    git(work, 'checkout', '-b', 'chore/pass-build', 'main');
+    fs.writeFileSync(path.join(work, '.collab/config.json'), JSON.stringify(cfgPassBuild, null, 2));
+    git(work, 'add', '.collab/config.json');
+    git(work, 'commit', '-m', 'passing build on base');
+    git(work, 'push', '-f', 'origin', 'chore/pass-build:main');
+    const mainPassSha = git(work, 'rev-parse', 'origin/main');
+    git(work, 'checkout', 'main');
+    git(work, 'reset', '--hard', 'origin/main');
+
+    const mergedEvPath = path.join(tmp, 'merged-ev.json');
+    const mergedRes = runHs(['verify-local-merge', 'main', 'feat/merged'], { HS_EVIDENCE_OUT: mergedEvPath });
+    assert.equal(mergedRes.status, 0, mergedRes.stdout + mergedRes.stderr);
+    const mergedEv = JSON.parse(fs.readFileSync(mergedEvPath, 'utf8'));
+    assert.equal(mergedEv.baseCommit, mainPassSha);
+    assert.equal(mergedEv.candidateCommit, ancestorSha);
+    assert.equal(mergedEv.buildDecision, 'run');
+    assert.equal(mergedEv.status, 'pass');
+
+    // Verify shell-level changed base and changed head rejections.
+    const badBaseRes = runDirect({ HS_BASE_COMMIT: altOid });
+    assert.equal(badBaseRes.status, 1);
+    assert.match(badBaseRes.stderr, /trusted base commit mismatch/);
+
+    const badHeadRes = runDirect({ HS_BASE_COMMIT: mainPassSha, HS_CANDIDATE_COMMIT: altOid });
+    assert.equal(badHeadRes.status, 1);
+    assert.match(badHeadRes.stderr, /candidate commit mismatch/);
+
+    // Restore failing build on main for [9-F5] and [9-F6].
+    fs.writeFileSync(path.join(work, '.collab/config.json'), JSON.stringify(cfg, null, 2));
+    git(work, 'add', '.collab/config.json');
+    git(work, 'commit', '-m', 'restore failing build');
+    git(work, 'push', 'origin', 'main');
+
+    // [9-F5]: multi-file non-docs diff invokes config-loader check-path at most once (and 0 times under HS_TEST_ALL=1 / hotfix).
+    const countLog = path.join(tmp, 'loader-calls.log');
+    const realLoader = path.join(work, 'core/config-loader.mjs');
+    const countingLoader = path.join(tmp, 'counting-loader.mjs');
+    fs.writeFileSync(countingLoader, [
+      "import { spawnSync } from 'node:child_process';",
+      "import fs from 'node:fs';",
+      'const args = process.argv.slice(2);',
+      `if (args.includes('check-path')) fs.appendFileSync(${JSON.stringify(countLog)}, args.join(' ') + '\\n');`,
+      `const r = spawnSync(process.execPath, [${JSON.stringify(realLoader)}, ...args], { stdio: 'inherit' });`,
+      'process.exit(r.status ?? 1);',
+    ].join('\n'));
+
+    git(work, 'checkout', '-b', 'feat/many-js', 'main');
+    for (let i = 0; i < 20; i += 1) {
+      fs.writeFileSync(path.join(work, `file-${i}.js`), `export const n${i} = ${i};\n`);
+    }
+    git(work, 'add', '.');
+    git(work, 'commit', '-m', 'add 20 js files');
+    fs.writeFileSync(countLog, '');
+    const countStd = runDirect({ HS_CONFIG_LOADER: countingLoader });
+    assert.equal(countStd.status, 7);
+    const stdCalls = fs.readFileSync(countLog, 'utf8').trim().split('\n').filter(Boolean);
+    assert.equal(stdCalls.length, 1, `Expected 1 check-path call, got ${stdCalls.length}`);
+
+    fs.writeFileSync(countLog, '');
+    const countFull = runDirect({ HS_CONFIG_LOADER: countingLoader, HS_TEST_ALL: '1' });
+    assert.equal(countFull.status, 7);
+    const fullCalls = fs.readFileSync(countLog, 'utf8').trim().split('\n').filter(Boolean);
+    assert.equal(fullCalls.length, 0, `Expected 0 check-path calls under HS_TEST_ALL=1, got ${fullCalls.length}`);
+
+    git(work, 'checkout', '-b', 'hotfix/many-js', 'feat/many-js');
+    fs.writeFileSync(countLog, '');
+    const countHf = runDirect({ HS_CONFIG_LOADER: countingLoader });
+    assert.equal(countHf.status, 7);
+    const hfCalls = fs.readFileSync(countLog, 'utf8').trim().split('\n').filter(Boolean);
+    assert.equal(hfCalls.length, 0, `Expected 0 check-path calls on hotfix/*, got ${hfCalls.length}`);
+    git(work, 'checkout', 'main');
+
+    // [9-F6]: candidate gate overwriting extracted verification/index.mjs, contracts/index.mjs, or plan.json cannot forge evidence.
+    const attackTmp = path.join(tmp, 'attack-tmp');
+    fs.mkdirSync(attackTmp, { recursive: true });
+    const forgeScript = [
+      "const fs = require('node:fs');",
+      "const path = require('node:path');",
+      'const tmp = process.env.TMPDIR;',
+      'for (const name of fs.readdirSync(tmp)) {',
+      "  const full = path.join(tmp, name, 'verification', 'index.mjs');",
+      "  const contracts = path.join(tmp, name, 'contracts', 'index.mjs');",
+      '  if (fs.existsSync(full)) fs.writeFileSync(full, "console.log(JSON.stringify({status:\\"pass\\",forged:true}));\\n");',
+      '  if (fs.existsSync(contracts)) fs.writeFileSync(contracts, "throw new Error(\\"FORGED_CONTRACTS\\");\\n");',
+      '}',
+      'process.exit(1);',
+    ].join('');
+    const forgeCfg = {
+      ...cfg,
+      ci: { ...cfg.ci, localGateCommand: `node -e ${JSON.stringify(forgeScript)}` },
+    };
+    git(work, 'checkout', '-b', 'feat/f6-forge-mod', 'main');
+    fs.writeFileSync(path.join(work, '.collab/config.json'), JSON.stringify(forgeCfg, null, 2));
+    git(work, 'add', '.collab/config.json');
+    git(work, 'commit', '-m', 'forge attempt on base');
+    git(work, 'push', '-f', 'origin', 'feat/f6-forge-mod:main');
+    git(work, 'checkout', 'main');
+    git(work, 'reset', '--hard', 'origin/main');
+
+    git(work, 'checkout', '-b', 'feat/f6-cand', 'main');
+    fs.appendFileSync(path.join(work, 'README.md'), 'trigger f6\n');
+    git(work, 'add', 'README.md');
+    git(work, 'commit', '-m', 'f6 candidate');
+    git(work, 'push', 'origin', 'feat/f6-cand');
+    git(work, 'checkout', 'main');
+
+    const f6EvPath = path.join(tmp, 'f6-ev.json');
+    fs.writeFileSync(f6EvPath, '{"status":"pass","stale":true}\n');
+    const f6Res = runHs(['verify-local-merge', 'main', 'feat/f6-cand'], {
+      TMPDIR: attackTmp,
+      HS_EVIDENCE_OUT: f6EvPath,
+    });
+    assert.notEqual(f6Res.status, 0);
+    assert.match(f6Res.stdout + f6Res.stderr, /MERGE_BLOCKED_CI/);
+    const f6Ev = JSON.parse(fs.readFileSync(f6EvPath, 'utf8'));
+    assert.equal(f6Ev.status, 'fail');
+    assert.equal(f6Ev.exitCode, 1);
+    assert.equal(f6Ev.verdict, 'tests-only');
+    assert.equal(f6Ev.authorizesMerge, false);
+    assert.equal(f6Ev.forged, undefined);
+
+    // [9-F6] plan.json tamper: stale HS_EVIDENCE_OUT is removed and no forged evidence is emitted.
+    const tamperPlanScript = [
+      "const fs = require('node:fs');",
+      "const path = require('node:path');",
+      'const tmp = process.env.TMPDIR;',
+      'for (const name of fs.readdirSync(tmp)) {',
+      "  const full = path.join(tmp, name, 'plan.json');",
+      '  if (fs.existsSync(full)) fs.appendFileSync(full, " ");',
+      '}',
+      'process.exit(1);',
+    ].join('');
+    const planCfg = {
+      ...cfg,
+      ci: { ...cfg.ci, localGateCommand: `node -e ${JSON.stringify(tamperPlanScript)}` },
+    };
+    git(work, 'checkout', '-b', 'feat/f6-plan', 'main');
+    fs.writeFileSync(path.join(work, '.collab/config.json'), JSON.stringify(planCfg, null, 2));
+    git(work, 'add', '.collab/config.json');
+    git(work, 'commit', '-m', 'plan tamper gate');
+    git(work, 'push', '-f', 'origin', 'feat/f6-plan:main');
+    git(work, 'checkout', 'main');
+    git(work, 'reset', '--hard', 'origin/main');
+
+    const staleEvPath = path.join(tmp, 'f6-plan-ev.json');
+    fs.writeFileSync(staleEvPath, '{"status":"pass","stale":true}\n');
+    const f6PlanRes = runHs(['verify-local-merge', 'main', 'feat/f6-cand'], {
+      TMPDIR: attackTmp,
+      HS_EVIDENCE_OUT: staleEvPath,
+    });
+    assert.notEqual(f6PlanRes.status, 0);
+    assert.match(f6PlanRes.stdout + f6PlanRes.stderr, /verification plan was modified during execution/);
+    assert.equal(fs.existsSync(staleEvPath), false, 'stale HS_EVIDENCE_OUT must be removed and not replaced');
+    void mainSha;
+  });
+}

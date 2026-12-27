@@ -26,6 +26,8 @@ node packages/verification/index.mjs verify-evidence [--input <file>]
 ## Security Invariants
 
 - Both `core/handshake.sh` and `core/verify-local-ci.sh` extract `verification/index.mjs` and its sibling `contracts/index.mjs` strictly from the trusted base Git ref (same layout — never mixed, never from a candidate working tree, never symlinks or submodules).
+- Before emitting evidence after checks finish, `core/verify-local-ci.sh` removes any pre-existing `HS_EVIDENCE_OUT` before checks run, checks the SHA-256 of the frozen `plan.json` captured in a shell variable before checks run, and re-extracts both `verification/index.mjs` and `contracts/index.mjs` from the immutable base commit OID into a fresh private `0700` directory. As documented in `docs/self-host.md`, this is not an OS sandbox against a hostile same-user process.
+- `core/verify-local-ci.sh` emits `expiresAt: null` by default (no implicit TTL policy is invented); `verifyEvidenceBinding()` keeps `requireExpiry: true` by default, so callers verifying raw gate output without an expiry must pass `{ requireExpiry: false }`. Callers must pass `expectedPolicyDigest`, `expectedPlanDigest`, `expectedLocalGateCommand`, and `expectedChecks` for full binding enforcement (omitting any optional expectation skips that assertion).
 - `authorizesMerge` is always `false` and `verdict` is always `'tests-only'`. Verification evidence never authorizes a merge on its own.
 - Dual SHA-1 (40-hex) and SHA-256 (64-hex) OIDs are supported, with strict same-format binding.
 

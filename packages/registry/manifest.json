@@ -83,13 +83,13 @@
         {
           "path": "packages/verification/README.md",
           "vendoredPath": "scripts/collab/verification/README.md",
-          "sha256": "5784ef985ea881f974ae32d61fe72c9b1d6ec359b67dfa8d78f0f6ada8139db9",
+          "sha256": "1852d1fd6151e5a9cb870b9d9b34e414754bdc2d8f86f029d472ad84a891ed5b",
           "executable": false
         },
         {
           "path": "packages/verification/index.mjs",
           "vendoredPath": "scripts/collab/verification/index.mjs",
-          "sha256": "22a91dc223f6b5ec615c50a4a19bdda1f67dfc73f1c8cbf2be38775d96e48d4f",
+          "sha256": "5a19c26662ad592835c6c5f359e4af9d18e9315afb088d75e3a617c881bca0c3",
           "executable": false
         }
       ]

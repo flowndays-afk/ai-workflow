@@ -8,6 +8,7 @@ set -eu
 umask 077
 
 # Never let caller handshake/ledger/evidence env vars contaminate isolated test runs.
+# Note: keep HS_TEST_ALL exported so host gates/builds honor full-suite selection ([9-F2]).
 candidate_branch="${HS_CANDIDATE_BRANCH:-}"
 expected_base_commit="${HS_BASE_COMMIT:-}"
 expected_candidate_commit="${HS_CANDIDATE_COMMIT:-}"
@@ -21,7 +22,7 @@ config_ref_env="${HS_CONFIG_REF:-}"
 default_branch="${HS_DEFAULT_BRANCH:-main}"
 unset HS_AGENT HS_ROLE HS_CLAIM HS_CI_MODE HS_CHECK_KIND HS_PHASE \
   HS_CANDIDATE_BRANCH HS_CANDIDATE_COMMIT HS_BASE_COMMIT HS_RUNTIME_COMMIT \
-  HS_ISOLATED_ENV HS_EVIDENCE_OUT HS_VERIFICATION_MODULE HS_TEST_ALL \
+  HS_ISOLATED_ENV HS_EVIDENCE_OUT HS_VERIFICATION_MODULE \
   HS_CONFIG_LOADER HS_CONFIG_REF HS_LOCAL_GATE_CMD HS_LOCAL_BUILD_CMD \
   HS_DEFAULT_BRANCH WORK_ORDER_BRANCH PLAN_ID_BRANCH
 
@@ -29,8 +30,9 @@ logs=$(mktemp -d)
 loader_tmp=""
 verifier_tmp=""
 work_tmp=""
+ev_tmp_dir=""
 cleanup() {
-  for _d in "$loader_tmp" "$verifier_tmp" "$work_tmp"; do
+  for _d in "$loader_tmp" "$verifier_tmp" "$work_tmp" "$ev_tmp_dir"; do
     if [ -n "$_d" ]; then
       rm -rf "$_d" >/dev/null 2>&1 || true
     fi
@@ -38,6 +40,7 @@ cleanup() {
   loader_tmp=""
   verifier_tmp=""
   work_tmp=""
+  ev_tmp_dir=""
 }
 trap 'cleanup' EXIT
 echo "Logs $logs"
@@ -87,6 +90,58 @@ extract_git_blob() {
   esac
 }
 
+extract_verification_pair() {
+  _evp_ref="$1"
+  _evp_dest_dir="$2"
+  mkdir -p "$_evp_dest_dir/verification" "$_evp_dest_dir/contracts"
+  chmod 700 "$_evp_dest_dir/verification" "$_evp_dest_dir/contracts"
+  for _pair in \
+    "scripts/collab/verification/index.mjs:scripts/collab/contracts/index.mjs" \
+    "packages/verification/index.mjs:packages/contracts/index.mjs"
+  do
+    _v_rel="${_pair%%:*}"
+    _c_rel="${_pair#*:}"
+    _v_rc=0
+    extract_git_blob "$_evp_ref" "$_v_rel" "$_evp_dest_dir/verification/index.mjs" || _v_rc=$?
+    if [ "$_v_rc" -eq 2 ]; then
+      continue
+    fi
+    if [ "$_v_rc" -ne 0 ]; then
+      echo "verify-local-ci failed: refusing non-regular verification module on $_evp_ref ($_v_rel)" >&2
+      return 1
+    fi
+    _c_rc=0
+    extract_git_blob "$_evp_ref" "$_c_rel" "$_evp_dest_dir/contracts/index.mjs" || _c_rc=$?
+    if [ "$_c_rc" -ne 0 ]; then
+      echo "verify-local-ci failed: trusted contracts dependency unavailable on $_evp_ref ($_c_rel)" >&2
+      return 1
+    fi
+    chmod 600 "$_evp_dest_dir/verification/index.mjs" "$_evp_dest_dir/contracts/index.mjs"
+    return 0
+  done
+  echo "verify-local-ci failed: trusted verification module unavailable on $_evp_ref" >&2
+  return 1
+}
+
+file_sha256() {
+  env -u NODE_OPTIONS -u NODE_PATH node -e '
+    const crypto = require("node:crypto");
+    const fs = require("node:fs");
+    const p = process.argv[1];
+    const st = fs.lstatSync(p);
+    if (st.isSymbolicLink() || !st.isFile()) process.exit(2);
+    process.stdout.write(crypto.createHash("sha256").update(fs.readFileSync(p)).digest("hex"));
+  ' "$1"
+}
+
+is_commit_oid() {
+  case "$1" in
+    ''|*[!0-9a-f]*) return 1 ;;
+  esac
+  _len=${#1}
+  [ "$_len" -eq 64 ] || [ "$_len" -eq 40 ]
+}
+
 loader=""
 if [ -n "$config_loader_env" ]; then
   if [ -f "$config_loader_env" ] && [ ! -L "$config_loader_env" ]; then
@@ -128,7 +183,7 @@ if [ -n "$verifier_mod_env" ]; then
   _contracts_dir="$_vm_root/contracts"
   _contracts_mod="$_contracts_dir/index.mjs"
   if [ "$_vm_base" != "index.mjs" ] || [ "$_vm_parent" != "verification" ] || \
-     [ -L "$_vm_root" ] || [ -L "$_vm_dir" ] || [ -L "$verifier_mod_env" ] || [ ! -f "$verifier_mod_env" ] || \
+     [ -L "$_vm_dir" ] || [ -L "$verifier_mod_env" ] || [ ! -f "$verifier_mod_env" ] || \
      [ -L "$_contracts_dir" ] || [ -L "$_contracts_mod" ] || [ ! -f "$_contracts_mod" ]; then
     echo "verify-local-ci failed: supplied verification module or sibling contracts module is invalid" >&2
     exit 1
@@ -137,39 +192,10 @@ if [ -n "$verifier_mod_env" ]; then
 else
   verifier_tmp=$(mktemp -d)
   chmod 700 "$verifier_tmp"
-  mkdir -p "$verifier_tmp/verification" "$verifier_tmp/contracts"
-  chmod 700 "$verifier_tmp/verification" "$verifier_tmp/contracts"
-  _layout_found=0
-  for _pair in \
-    "scripts/collab/verification/index.mjs:scripts/collab/contracts/index.mjs" \
-    "packages/verification/index.mjs:packages/contracts/index.mjs"
-  do
-    _v_rel="${_pair%%:*}"
-    _c_rel="${_pair#*:}"
-    _v_rc=0
-    extract_git_blob "$rule_ref" "$_v_rel" "$verifier_tmp/verification/index.mjs" || _v_rc=$?
-    if [ "$_v_rc" -eq 2 ]; then
-      continue
-    fi
-    if [ "$_v_rc" -ne 0 ]; then
-      echo "verify-local-ci failed: refusing non-regular verification module on $rule_ref ($_v_rel)" >&2
-      exit 1
-    fi
-    _c_rc=0
-    extract_git_blob "$rule_ref" "$_c_rel" "$verifier_tmp/contracts/index.mjs" || _c_rc=$?
-    if [ "$_c_rc" -ne 0 ]; then
-      echo "verify-local-ci failed: trusted contracts dependency unavailable on $rule_ref ($_c_rel)" >&2
-      exit 1
-    fi
-    chmod 600 "$verifier_tmp/verification/index.mjs" "$verifier_tmp/contracts/index.mjs"
-    verifier_mod="$verifier_tmp/verification/index.mjs"
-    _layout_found=1
-    break
-  done
-  if [ "$_layout_found" -ne 1 ]; then
-    echo "verify-local-ci failed: trusted verification module unavailable on $rule_ref" >&2
+  if ! extract_verification_pair "$rule_ref" "$verifier_tmp"; then
     exit 1
   fi
+  verifier_mod="$verifier_tmp/verification/index.mjs"
 fi
 
 work_tmp=$(mktemp -d)
@@ -205,12 +231,26 @@ fi
 mh=$(git rev-parse -q --verify "MERGE_HEAD^{commit}" 2>/dev/null || true)
 if [ -n "$mh" ]; then
   candidate_commit="$mh"
+  if [ -n "$expected_candidate_commit" ] && [ "$expected_candidate_commit" != "$mh" ]; then
+    echo "verify-local-ci failed: candidate commit mismatch" >&2
+    exit 1
+  fi
+elif [ -n "$expected_candidate_commit" ]; then
+  if ! is_commit_oid "$expected_candidate_commit"; then
+    echo "verify-local-ci failed: candidate commit mismatch" >&2
+    exit 1
+  fi
+  if [ "$expected_candidate_commit" = "$head_commit" ]; then
+    candidate_commit="$head_commit"
+  elif [ "$head_commit" = "$base_commit" ] && git merge-base --is-ancestor "$expected_candidate_commit" "$head_commit" 2>/dev/null; then
+    # Trial merge reported "Already up to date" (candidate is already contained in trusted base).
+    candidate_commit="$expected_candidate_commit"
+  else
+    echo "verify-local-ci failed: candidate commit mismatch" >&2
+    exit 1
+  fi
 else
   candidate_commit="$head_commit"
-fi
-if [ -n "$expected_candidate_commit" ] && [ "$expected_candidate_commit" != "$candidate_commit" ]; then
-  echo "verify-local-ci failed: candidate commit mismatch" >&2
-  exit 1
 fi
 
 if [ -n "$runtime_commit_env" ]; then
@@ -244,7 +284,35 @@ if ! env -u NODE_OPTIONS -u NODE_PATH node -e '
 
   const curRes = gitRun(["branch", "--show-current"]);
   const currentBranch = curRes.status === 0 ? (curRes.stdout || "").replace(/\r?\n$/, "") : "";
-  const isValidRef = (name) => Boolean(name) && gitRun(["check-ref-format", "--branch", name]).status === 0;
+  const isValidRef = (name) => (
+    Boolean(name)
+    && !name.startsWith("-")
+    && !name.startsWith("refs/")
+    && gitRun(["check-ref-format", "--branch", name]).status === 0
+  );
+  const branchForbidsSkip = (name) => {
+    if (!name || name.startsWith("-")) return true;
+    if (
+      name.startsWith("hotfix/")
+      || name.startsWith("refs/heads/hotfix/")
+      || name.startsWith("origin/hotfix/")
+      || name.startsWith("refs/remotes/origin/hotfix/")
+    ) {
+      return true;
+    }
+    if (releaseBranch) {
+      if (
+        name === releaseBranch
+        || name === `refs/heads/${releaseBranch}`
+        || name === `origin/${releaseBranch}`
+        || name === `refs/remotes/origin/${releaseBranch}`
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   const currentBranchValid = isValidRef(currentBranch);
   const candidateBranchValid = isValidRef(candidateBranch);
 
@@ -260,47 +328,79 @@ if ! env -u NODE_OPTIONS -u NODE_PATH node -e '
   const diffStaged = gitRun(["diff", "--cached", "--quiet", "HEAD"]).status !== 0;
   const hasUncommittedChanges = diffUnstaged || diffStaged;
 
-  let diffBase = "";
-  let diffHead = "";
-  if (mh) {
-    diffBase = "HEAD";
-    diffHead = mh;
-  } else {
-    const defRef = gitRun(["rev-parse", "-q", "--verify", `origin/${defaultBranch}^{commit}`]);
-    if (defRef.status === 0) {
-      diffBase = `origin/${defaultBranch}`;
-      diffHead = "HEAD";
+  // Only inspect and classify diff paths when a docs-only build skip is still possible ([9-F5]).
+  let skipStillPossible = Boolean(buildCmd) && testAllFlag !== "1";
+  if (skipStillPossible) {
+    if (currentBranch) {
+      if (branchForbidsSkip(currentBranch) || !currentBranchValid) skipStillPossible = false;
+      if (candidateBranch && (candidateBranch !== currentBranch || branchForbidsSkip(candidateBranch) || !candidateBranchValid)) {
+        skipStillPossible = false;
+      }
+    } else if (mh) {
+      if (!candidateBranch || branchForbidsSkip(candidateBranch) || !candidateBranchValid) skipStillPossible = false;
+    } else {
+      skipStillPossible = false;
+    }
+    if (skipStillPossible && mh && candidateBranch) {
+      if (!originCandidateCommit || originCandidateCommit !== mh) skipStillPossible = false;
+    }
+    if (skipStillPossible && (hasUntrackedFiles || (!mh && hasUncommittedChanges))) {
+      skipStillPossible = false;
     }
   }
 
   let diffAvailable = false;
   const changedFiles = [];
-  if (diffBase && diffHead) {
-    const mb = gitRun(["merge-base", diffBase, diffHead]);
-    if (mb.status === 0 && (mb.stdout || "").trim()) {
-      const start = mb.stdout.trim();
-      const raw = gitRun(["-c", "core.quotePath=false", "diff", "-z", "--no-renames", "--name-status", start, diffHead], { buffer: true });
-      if (raw.status === 0 && raw.stdout) {
-        const text = raw.stdout.toString("utf8");
-        if (text.length === 0) {
-          diffAvailable = false;
-        } else {
-          const parts = text.split("\0");
-          if (parts[parts.length - 1] === "") parts.pop();
-          if (parts.length > 0 && parts.length % 2 === 0) {
-            diffAvailable = true;
-            for (let i = 0; i < parts.length; i += 2) {
-              const status = parts[i];
-              const filePath = parts[i + 1];
-              let docsMatch = false;
-              if (status === "A" || status === "M") {
-                const chk = spawnSync(process.execPath, [loaderPath, "--git-ref", ruleRef, "check-path", "docs-only", filePath], {
-                  env: cleanNodeEnv,
-                  stdio: ["ignore", "ignore", "ignore"],
-                });
-                docsMatch = chk.status === 0;
+  if (skipStillPossible) {
+    let diffBase = "";
+    let diffHead = "";
+    if (mh) {
+      diffBase = "HEAD";
+      diffHead = mh;
+    } else {
+      const defRef = gitRun(["rev-parse", "-q", "--verify", `origin/${defaultBranch}^{commit}`]);
+      if (defRef.status === 0) {
+        diffBase = `origin/${defaultBranch}`;
+        diffHead = "HEAD";
+      }
+    }
+
+    if (diffBase && diffHead) {
+      const mb = gitRun(["merge-base", diffBase, diffHead]);
+      if (mb.status === 0 && (mb.stdout || "").trim()) {
+        const start = mb.stdout.trim();
+        const raw = gitRun(["-c", "core.quotePath=false", "diff", "-z", "--no-renames", "--name-status", start, diffHead], { buffer: true });
+        if (raw.status === 0 && raw.stdout) {
+          const text = raw.stdout.toString("utf8");
+          if (text.length > 0) {
+            const parts = text.split("\0");
+            if (parts[parts.length - 1] === "") parts.pop();
+            if (parts.length > 0 && parts.length % 2 === 0) {
+              diffAvailable = true;
+              let nonAdditive = false;
+              const pairs = [];
+              for (let i = 0; i < parts.length; i += 2) {
+                const status = parts[i];
+                const filePath = parts[i + 1];
+                if (status !== "A" && status !== "M") {
+                  changedFiles.push({ status, path: filePath, docsOnly: false });
+                  nonAdditive = true;
+                  break;
+                }
+                pairs.push([status, filePath]);
               }
-              changedFiles.push({ status, path: filePath, docsOnly: docsMatch });
+              if (!nonAdditive) {
+                // Stop classifying at the first non-docs path ([9-F5]).
+                for (const [status, filePath] of pairs) {
+                  const chk = spawnSync(process.execPath, [loaderPath, "--git-ref", ruleRef, "check-path", "docs-only", filePath], {
+                    env: cleanNodeEnv,
+                    stdio: ["ignore", "ignore", "ignore"],
+                  });
+                  const docsMatch = chk.status === 0;
+                  changedFiles.push({ status, path: filePath, docsOnly: docsMatch });
+                  if (!docsMatch) break;
+                }
+              }
             }
           }
         }
@@ -343,6 +443,11 @@ if ! env -u NODE_OPTIONS -u NODE_PATH node "$verifier_mod" plan --input "$plan_i
   exit 1
 fi
 
+plan_file_sha256=$(file_sha256 "$plan_json") || {
+  echo "verify-local-ci failed: unable to hash frozen verification plan" >&2
+  exit 1
+}
+
 if ! env -u NODE_OPTIONS -u NODE_PATH node "$verifier_mod" plan --input "$plan_input_json" --format shell >"$work_tmp/plan.sh" 2>"$work_tmp/plan-sh.err"; then
   cat "$work_tmp/plan-sh.err" >&2 || true
   exit 1
@@ -353,6 +458,15 @@ if [ "$PLAN_SUITE" = "full" ]; then
   echo "Suite full"
 else
   echo "Suite standard"
+fi
+
+# Remove any stale pre-existing file at HS_EVIDENCE_OUT before candidate checks run.
+if [ -n "$evidence_out" ]; then
+  if [ -L "$evidence_out" ] || [ -d "$evidence_out" ]; then
+    echo "verify-local-ci failed: refusing to write evidence to symlink or directory ($evidence_out)" >&2
+    exit 1
+  fi
+  rm -f "$evidence_out"
 fi
 
 gate_status="skipped"
@@ -367,11 +481,44 @@ emit_evidence_if_requested() {
     echo "verify-local-ci failed: refusing to write evidence to symlink or directory ($evidence_out)" >&2
     return 1
   fi
-  _ev_in="$work_tmp/evidence-input.json"
-  _ev_tmp="$work_tmp/evidence.json"
+  if [ ! -f "$plan_json" ] || [ -L "$plan_json" ]; then
+    echo "verify-local-ci failed: verification plan missing or symlinked before evidence emission" >&2
+    return 1
+  fi
+  _cur_plan_sha=$(file_sha256 "$plan_json" 2>/dev/null || true)
+  if [ "$_cur_plan_sha" != "$plan_file_sha256" ]; then
+    echo "verify-local-ci failed: verification plan was modified during execution" >&2
+    return 1
+  fi
+
+  # Re-extract both verification/index.mjs and contracts/index.mjs strictly from the
+  # immutable base commit OID into a fresh private directory after candidate code exits ([9-F6]).
+  # Note: same-user OS sandboxing limits still apply (see docs/self-host.md).
+  ev_tmp_dir=$(mktemp -d) || {
+    echo "verify-local-ci failed: unable to create private evidence temp dir" >&2
+    return 1
+  }
+  chmod 700 "$ev_tmp_dir"
+  if ! extract_verification_pair "$base_commit" "$ev_tmp_dir"; then
+    rm -rf "$ev_tmp_dir" >/dev/null 2>&1 || true
+    ev_tmp_dir=""
+    return 1
+  fi
+  cp "$plan_json" "$ev_tmp_dir/plan.json"
+  chmod 600 "$ev_tmp_dir/plan.json"
+  _recheck_sha=$(file_sha256 "$ev_tmp_dir/plan.json" 2>/dev/null || true)
+  if [ "$_recheck_sha" != "$plan_file_sha256" ]; then
+    echo "verify-local-ci failed: verification plan copy mismatch before evidence emission" >&2
+    rm -rf "$ev_tmp_dir" >/dev/null 2>&1 || true
+    ev_tmp_dir=""
+    return 1
+  fi
+
+  _ev_in="$ev_tmp_dir/evidence-input.json"
+  _ev_tmp="$ev_tmp_dir/evidence.json"
   _iso_bool=false
   [ "$isolated_env_flag" = "1" ] && _iso_bool=true
-  env -u NODE_OPTIONS -u NODE_PATH node -e '
+  if ! env -u NODE_OPTIONS -u NODE_PATH node -e '
     const fs = require("node:fs");
     const [outPath, planPath, runtimeCommit, isoStr, gateSt, gateExit, buildSt, buildExit, buildSkipReason, hasBuild] = process.argv.slice(1);
     const plan = JSON.parse(fs.readFileSync(planPath, "utf8"));
@@ -403,19 +550,31 @@ emit_evidence_if_requested() {
       expiresAt: null,
     };
     fs.writeFileSync(outPath, JSON.stringify(payload), { mode: 0o600 });
-  ' "$_ev_in" "$plan_json" "$runtime_commit" "$_iso_bool" \
-    "$gate_status" "$gate_exit" "$build_status" "$build_exit" "$build_skip_reason" "$PLAN_HAS_BUILD" || return 1
-  env -u NODE_OPTIONS -u NODE_PATH node "$verifier_mod" evidence --input "$_ev_in" >"$_ev_tmp" || return 1
+  ' "$_ev_in" "$ev_tmp_dir/plan.json" "$runtime_commit" "$_iso_bool" \
+    "$gate_status" "$gate_exit" "$build_status" "$build_exit" "$build_skip_reason" "$PLAN_HAS_BUILD"; then
+    rm -rf "$ev_tmp_dir" >/dev/null 2>&1 || true
+    ev_tmp_dir=""
+    return 1
+  fi
+  if ! env -u NODE_OPTIONS -u NODE_PATH node "$ev_tmp_dir/verification/index.mjs" evidence --input "$_ev_in" >"$_ev_tmp"; then
+    rm -rf "$ev_tmp_dir" >/dev/null 2>&1 || true
+    ev_tmp_dir=""
+    return 1
+  fi
   _ev_parent=$(dirname "$evidence_out")
   mkdir -p "$_ev_parent"
   _ev_stage="${evidence_out}.tmp.$$"
   if [ -L "$_ev_stage" ]; then
     echo "verify-local-ci failed: refusing symlink staging path ($_ev_stage)" >&2
+    rm -rf "$ev_tmp_dir" >/dev/null 2>&1 || true
+    ev_tmp_dir=""
     return 1
   fi
   cp "$_ev_tmp" "$_ev_stage"
   chmod 600 "$_ev_stage"
   mv -f "$_ev_stage" "$evidence_out"
+  rm -rf "$ev_tmp_dir" >/dev/null 2>&1 || true
+  ev_tmp_dir=""
 }
 
 run_step() {

@@ -461,8 +461,8 @@ function evaluateBuildDecision({
     return { runBuild: true, buildReason: 'full-suite' };
   }
 
-  const curValid = currentBranchValid === undefined ? isValidBranchName(currentBranch) : currentBranchValid === true;
-  const candValid = candidateBranchValid === undefined ? isValidBranchName(candidateBranch) : candidateBranchValid === true;
+  const curValid = isValidBranchName(currentBranch) && (currentBranchValid === undefined || currentBranchValid === true);
+  const candValid = isValidBranchName(candidateBranch) && (candidateBranchValid === undefined || candidateBranchValid === true);
 
   if (currentBranch) {
     if (branchForbidsBuildSkip(currentBranch, releaseBranch) || !curValid) {
@@ -478,12 +478,17 @@ function evaluateBuildDecision({
     if (!candidateBranch || branchForbidsBuildSkip(candidateBranch, releaseBranch) || !candValid) {
       return { runBuild: true, buildReason: 'missing-or-protected-candidate' };
     }
-    if (!originCandidateCommit || originCandidateCommit !== mergeHeadCommit) {
-      return { runBuild: true, buildReason: 'candidate-oid-mismatch' };
-    }
   } else {
     // Detached HEAD without verified candidate identity: fail closed and run build.
     return { runBuild: true, buildReason: 'detached-head-unverified' };
+  }
+
+  // Whenever candidate identity is supplied during a trial merge (named or detached HEAD),
+  // require origin/<candidate> to match MERGE_HEAD.
+  if (mergeHeadCommit && candidateBranch) {
+    if (!originCandidateCommit || originCandidateCommit !== mergeHeadCommit) {
+      return { runBuild: true, buildReason: 'candidate-oid-mismatch' };
+    }
   }
 
   if (hasUntrackedFiles) {
@@ -968,6 +973,13 @@ export function normalizeVerificationEvidence(input) {
  * Verify that an emitted verification evidence object is contract-valid, untampered, fresh,
  * isolated, and bound to the exact expected base commit, candidate commit, runtime commit,
  * policy digest, plan digest, gate command, and checks. Rejects replay across commits or policies.
+ *
+ * Callers requiring full policy, plan, command, or check-set binding MUST supply
+ * `expectedPolicyDigest`, `expectedPlanDigest`, `expectedLocalGateCommand`, and `expectedChecks`
+ * (omitting any of those skips that specific assertion). `requireExpiry` defaults to `true`;
+ * callers verifying evidence emitted directly by `core/verify-local-ci.sh` (which emits
+ * `expiresAt: null` when no explicit TTL is configured) must pass `requireExpiry: false`
+ * unless an expiry is populated separately.
  *
  * @param {Record<string, any>} evidence
  * @param {Record<string, any>} [expectations]
