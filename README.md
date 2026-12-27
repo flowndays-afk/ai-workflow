@@ -49,12 +49,16 @@ See [`docs/architecture.md`](docs/architecture.md) for the full layout, SHA-1/SH
    ```
    Supported presets: `minimal`, `node-ts`, `python`, `go` (from [`config/examples/`](config/examples/)). Pass `--with-factories` to include optional polling-mode factory skills, or `--config-path workflow.config.json` to place config at the repo root.
 
-2. **Commit and push the vendored workflow and ledger branches**:
+   `--init-ledgers` is **local only**: it never contacts or pushes to remotes. Missing `plan-ids` and `work-orders` branches are created as orphan empty-tree commits with the canonical bootstrap subjects (`plan-id 0: bootstrap` and `[ORDER:INIT] bootstrap`). Re-running `init --init-ledgers` preserves existing branch tips and files, and fails closed without resetting any malformed ledger tip.
+
+2. **Explicitly publish the vendored workflow and ledger branches** (when you are ready for collaboration):
    ```sh
    git add .
    git commit -m "chore: vendor ai-workflow"
    git push -u origin main plan-ids work-orders
+   git fetch origin main plan-ids work-orders
    ```
+   After this first publication, `claim-id` allocates sequential IDs starting at `1`, repeats return the existing ID for the same title, and `order-post` / `order-list` operate against `origin/work-orders`.
 
 3. **Run read-only health checks**:
    ```sh
@@ -73,6 +77,21 @@ See [`docs/architecture.md`](docs/architecture.md) for the full layout, SHA-1/SH
    node /path/to/ai-workflow/bin/cli.mjs sync --cwd /path/to/host-repo --source /path/to/ai-workflow --pin v0.1.0
    node /path/to/ai-workflow/bin/cli.mjs sync --cwd /path/to/host-repo --check
    ```
+
+### Diagnosing Existing Invalid Ledgers (Non-Destructive)
+
+Earlier `v0.1.0` `init --init-ledgers` runs wrote `Initialize plan-ids ledger` and `Initialize work-orders ledger` subjects, which cause `claim-id` to fail with `PLAN_ID_LEDGER_CORRUPT`. Both `init --init-ledgers` and `doctor` reject malformed local ledger tips without resetting or overwriting them.
+
+Inspect local and remote state with read-only commands before taking any manual recovery action:
+
+```sh
+git log -n 5 --oneline --decorate plan-ids
+git log -n 5 --oneline --decorate work-orders
+git ls-remote --heads origin plan-ids work-orders
+node /path/to/ai-workflow/bin/cli.mjs doctor --cwd /path/to/host-repo
+```
+
+Never force-push or reset a ledger branch that already contains published IDs or work orders. Only recreate a ledger if the owner confirms it holds no real history (for example, a single unpublished bootstrap commit).
 
 ## Core vs Optional Features Matrix
 
