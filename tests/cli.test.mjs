@@ -1550,3 +1550,150 @@ test('cli first init keeps registry when host already has its own skill ([4-F3])
   assert.match(conflictRes.stderr, /^Sync rejected \(conflicts\)/m);
   assert.match(conflictRes.stderr, /sync --with-factories.*sync --no-factories/);
 });
+
+test('cli modules list and doctor verify local layout, legacy v0.1 host compatibility, and fail closed on invalid manifests', (t) => {
+  // 1. Local distribution inventory on this repository.
+  const localText = runCli(['modules', 'list', '--cwd', REPO_ROOT]);
+  assert.equal(localText.status, 0, localText.stderr || localText.stdout);
+  assert.match(localText.stdout, /Layout: local \(packages\/registry\/manifest\.json\)/);
+  assert.match(localText.stdout, /Load order: contracts -> registry/);
+  assert.match(localText.stdout, /MODULES_OK \(2 module\(s\), local layout\)/);
+
+  const localJson = runCli(['modules', 'list', '--cwd', REPO_ROOT, '--layout', 'local', '--json']);
+  assert.equal(localJson.status, 0, localJson.stderr || localJson.stdout);
+  const parsedLocal = JSON.parse(localJson.stdout);
+  assert.equal(parsedLocal.ok, true);
+  assert.equal(parsedLocal.layout, 'local');
+  assert.deepEqual(parsedLocal.loadOrder, ['contracts', 'registry']);
+
+  // 2. Help output documents modules list; unknown subcommands and unsafe --manifest fail closed.
+  const helpRes = runCli(['--help']);
+  assert.equal(helpRes.status, 0);
+  assert.match(helpRes.stdout, /ai-workflow modules list/);
+  for (const badArgs of [['modules'], ['modules', 'upgrade'], ['modules', 'publish'], ['modules', 'exec']]) {
+    const res = runCli(badArgs);
+    assert.equal(res.status, 1, `expected exit 1 for ${badArgs.join(' ')}`);
+  }
+
+  const traversalRes = runCli(['modules', 'list', '--cwd', REPO_ROOT, '--manifest', '../escape.json', '--json']);
+  assert.equal(traversalRes.status, 1);
+  assert.ok(JSON.parse(traversalRes.stdout).problems.some((p) => p.code === 'PATH_TRAVERSAL'));
+
+  // 3. Fresh v0.1 host install stays readable in both modules list and doctor (modules.compat pass).
+  const hostDir = makeTempDir('aiwf-cli-modules-host-');
+  t.after(() => fs.rmSync(hostDir, { recursive: true, force: true }));
+  initGitRepo(hostDir, 'sha256');
+  const initRes = runCli(['init', '--cwd', hostDir]);
+  assert.equal(initRes.status, 0, initRes.stderr || initRes.stdout);
+
+  const legacyList = runCli(['modules', 'list', '--cwd', hostDir, '--json']);
+  assert.equal(legacyList.status, 0, legacyList.stderr || legacyList.stdout);
+  const parsedLegacy = JSON.parse(legacyList.stdout);
+  assert.equal(parsedLegacy.ok, true);
+  assert.equal(parsedLegacy.legacy, true);
+  assert.equal(parsedLegacy.layout, 'legacy-v0.1');
+
+  const legacyDoc = runCli(['doctor', '--cwd', hostDir, '--json']);
+  assert.equal(legacyDoc.status, 0, legacyDoc.stderr || legacyDoc.stdout);
+  const modCheckPass = JSON.parse(legacyDoc.stdout).checks.find((c) => c.id === 'modules.compat');
+  assert.equal(modCheckPass?.status, 'pass');
+  assert.match(modCheckPass.message, /Legacy v0\.1 host install readable/);
+
+  // 4. Incompatible vendored manifest causes both modules list and doctor to fail closed.
+  const badManifest = {
+    schema: 'ai-workflow.module-manifest',
+    version: '1.0.0',
+    distribution: 'ai-workflow',
+    distributionVersion: '0.2.0',
+    contractVersion: '1.0.0',
+    sourceCommit: null,
+    pin: null,
+    modules: [
+      {
+        name: 'alpha',
+        version: '1.0.0',
+        contractVersion: '2.0.0',
+        description: 'Incompatible major contract.',
+        entrypoint: 'scripts/collab/alpha/index.mjs',
+        dependencies: [],
+        files: [{ path: 'scripts/collab/alpha/index.mjs', sha256: '0'.repeat(64), executable: false }],
+      },
+    ],
+  };
+  const vendoredManifestAbs = path.join(hostDir, '.collab/modules.manifest.json');
+  fs.writeFileSync(vendoredManifestAbs, `${JSON.stringify(badManifest, null, 2)}\n`);
+
+  const badList = runCli(['modules', 'list', '--cwd', hostDir]);
+  assert.equal(badList.status, 1);
+  assert.match(badList.stderr, /MODULES_FAIL/);
+  assert.match(badList.stderr, /UNKNOWN_MAJOR_VERSION/);
+
+  const badDoc = runCli(['doctor', '--cwd', hostDir, '--json']);
+  assert.equal(badDoc.status, 1);
+  const modCheckFail = JSON.parse(badDoc.stdout).checks.find((c) => c.id === 'modules.compat');
+  assert.equal(modCheckFail?.status, 'fail');
+  assert.match(modCheckFail.details.join('\n'), /UNKNOWN_MAJOR_VERSION/);
+});
+
+test('cli doctor keeps healthy v0.1 hosts readable despite host packages/ files, symlinks, or foreign manifest ([8-F1], [8-N1])', (t) => {
+  const mkHost = () => {
+    const dir = makeTempDir('aiwf-cli-f1-');
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    initGitRepo(dir, 'sha256');
+    const initRes = runCli(['init', '--cwd', dir]);
+    assert.equal(initRes.status, 0, initRes.stderr || initRes.stdout);
+    // Simulate a host installed from a pre-release source version ([8-N1]).
+    const lockPath = path.join(dir, '.collab/ai-workflow.lock.json');
+    const lock = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+    lock.packageVersion = '0.1.1-rc.1';
+    fs.writeFileSync(lockPath, `${JSON.stringify(lock, null, 2)}\n`);
+    return dir;
+  };
+
+  // Case 1: Host has its own packages/registry/manifest.json.
+  const hostManifest = mkHost();
+  fs.mkdirSync(path.join(hostManifest, 'packages/registry'), { recursive: true });
+  fs.writeFileSync(path.join(hostManifest, 'packages/registry/manifest.json'), JSON.stringify({ name: 'my-registry', version: '3.1.0' }));
+  const doc1 = runCli(['doctor', '--cwd', hostManifest, '--json']);
+  assert.equal(doc1.status, 0, doc1.stdout || doc1.stderr);
+  assert.equal(JSON.parse(doc1.stdout).checks.find((c) => c.id === 'modules.compat')?.status, 'pass');
+  assert.equal(JSON.parse(runCli(['modules', 'list', '--cwd', hostManifest, '--json']).stdout).layout, 'legacy-v0.1');
+
+  // Case 2: Host has an ordinary file named packages.
+  const hostFile = mkHost();
+  fs.writeFileSync(path.join(hostFile, 'packages'), 'host file');
+  const doc2 = runCli(['doctor', '--cwd', hostFile, '--json']);
+  assert.equal(doc2.status, 0, doc2.stdout || doc2.stderr);
+  assert.equal(JSON.parse(doc2.stdout).checks.find((c) => c.id === 'modules.compat')?.status, 'pass');
+
+  // Case 3: Host has packages symlinked to libs.
+  const hostPkgLink = mkHost();
+  fs.mkdirSync(path.join(hostPkgLink, 'libs'), { recursive: true });
+  fs.symlinkSync(path.join(hostPkgLink, 'libs'), path.join(hostPkgLink, 'packages'));
+  const doc3 = runCli(['doctor', '--cwd', hostPkgLink, '--json']);
+  assert.equal(doc3.status, 0, doc3.stdout || doc3.stderr);
+  assert.equal(JSON.parse(doc3.stdout).checks.find((c) => c.id === 'modules.compat')?.status, 'pass');
+
+  // Case 4: Host has packages/registry symlinked to another directory.
+  const hostRegLink = mkHost();
+  fs.mkdirSync(path.join(hostRegLink, 'packages'), { recursive: true });
+  fs.mkdirSync(path.join(hostRegLink, 'alt'), { recursive: true });
+  fs.symlinkSync(path.join(hostRegLink, 'alt'), path.join(hostRegLink, 'packages/registry'));
+  const doc4 = runCli(['doctor', '--cwd', hostRegLink, '--json']);
+  assert.equal(doc4.status, 0, doc4.stdout || doc4.stderr);
+  assert.equal(JSON.parse(doc4.stdout).checks.find((c) => c.id === 'modules.compat')?.status, 'pass');
+
+  // Case 5: Poisoned .collab/modules.manifest.json symlink STILL fails closed even with lockfile present.
+  const poisonHost = mkHost();
+  const outsideTarget = path.join(makeTempDir('aiwf-cli-f1-out-'), 'fake.json');
+  t.after(() => fs.rmSync(path.dirname(outsideTarget), { recursive: true, force: true }));
+  fs.writeFileSync(outsideTarget, '{}');
+  fs.symlinkSync(outsideTarget, path.join(poisonHost, '.collab/modules.manifest.json'));
+  const poisonDoc = runCli(['doctor', '--cwd', poisonHost, '--json']);
+  assert.equal(poisonDoc.status, 1);
+  const poisonCheck = JSON.parse(poisonDoc.stdout).checks.find((c) => c.id === 'modules.compat');
+  assert.equal(poisonCheck?.status, 'fail');
+  assert.match(poisonCheck.details.join('\n'), /SYMLINK_FORBIDDEN/);
+});
+
+

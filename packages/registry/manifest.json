@@ -1,0 +1,69 @@
+{
+  "schema": "ai-workflow.module-manifest",
+  "version": "1.0.0",
+  "distribution": "ai-workflow",
+  "distributionVersion": "0.1.0",
+  "contractVersion": "1.0.0",
+  "sourceCommit": null,
+  "pin": null,
+  "modules": [
+    {
+      "name": "contracts",
+      "version": "1.0.0",
+      "contractVersion": "1.0.0",
+      "description": "Versioned v1 data contracts, fail-closed validators, merge-authorization guard, and legacy adapters.",
+      "entrypoint": "packages/contracts/index.mjs",
+      "vendoredEntrypoint": "scripts/collab/contracts/index.mjs",
+      "dependencies": [],
+      "files": [
+        {
+          "path": "packages/contracts/README.md",
+          "vendoredPath": "scripts/collab/contracts/README.md",
+          "sha256": "57d7412c2ce8fbbe057d9b72e28eb3851b9b4fc0ecbfe7b03ec45878e87a0f12",
+          "executable": false
+        },
+        {
+          "path": "packages/contracts/fixtures/index.mjs",
+          "vendoredPath": "scripts/collab/contracts/fixtures/index.mjs",
+          "sha256": "51057e97a8fe864ef56393ccd3f0eb8fea041a1d96a46705fc26ef605256e8ff",
+          "executable": false
+        },
+        {
+          "path": "packages/contracts/index.mjs",
+          "vendoredPath": "scripts/collab/contracts/index.mjs",
+          "sha256": "7bed1e722ec7ac68c0a1076608e8e0735c07f891fcf9a2fd886aa75c5df09a74",
+          "executable": false
+        }
+      ]
+    },
+    {
+      "name": "registry",
+      "version": "1.0.0",
+      "contractVersion": "1.0.0",
+      "description": "Read-only module manifest validator, compatibility checker, and deterministic trusted file resolver.",
+      "entrypoint": "packages/registry/index.mjs",
+      "vendoredEntrypoint": "scripts/collab/registry/index.mjs",
+      "dependencies": [
+        {
+          "name": "contracts",
+          "contractMajor": 1,
+          "minVersion": "1.0.0"
+        }
+      ],
+      "files": [
+        {
+          "path": "packages/registry/README.md",
+          "vendoredPath": "scripts/collab/registry/README.md",
+          "sha256": "1d09befd35b924d31344563781481599aea7f82d373154429919d1bfb4eea985",
+          "executable": false
+        },
+        {
+          "path": "packages/registry/index.mjs",
+          "vendoredPath": "scripts/collab/registry/index.mjs",
+          "sha256": "29c79e50f6a651d5a29a4ffb72b06c01bba6f0bd5703d5fdc08973b79aad6330",
+          "executable": false
+        }
+      ]
+    }
+  ]
+}
