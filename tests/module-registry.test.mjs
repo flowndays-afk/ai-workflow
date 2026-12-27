@@ -567,3 +567,271 @@ test('registry module performs no writes, subprocesses, network calls, or dynami
   assert.doesNotMatch(src, /\bimport\s*\(|\beval\s*\(|new Function\b/);
   assert.doesNotMatch(src, /\.\.\/(?:core|bin|scripts)\//);
 });
+
+test('auto-detect prefers legacy v0.1 lockfile over host packages/ directory ([8-F1]) and accepts pre-release packageVersion ([8-N1])', (t) => {
+  const setupHost = () => {
+    const dir = makeTempDir(t, 'aiwf-f1-host-');
+    writeFile(dir, LEGACY_LOCKFILE_RELPATH, `${JSON.stringify({ ...buildLegacyLockfile(SHA256_OID), packageVersion: '0.1.1-rc.1' }, null, 2)}\n`);
+    return dir;
+  };
+
+  // 1. Host's own packages/registry/manifest.json with foreign schema.
+  const hostManifestDir = setupHost();
+  writeFile(hostManifestDir, LOCAL_MANIFEST_RELPATH, JSON.stringify({ name: 'my-registry', version: '3.1.0' }));
+  const r1 = listModules({ cwd: hostManifestDir, verifyFiles: true });
+  assert.equal(r1.ok, true);
+  assert.equal(r1.layout, 'legacy-v0.1');
+  assert.equal(r1.legacyInfo.packageVersion, '0.1.1-rc.1');
+  // Explicit --layout local still fails closed against the foreign manifest.
+  const explicitLocal = listModules({ cwd: hostManifestDir, layout: 'local', verifyFiles: true });
+  assert.equal(explicitLocal.ok, false);
+
+  // 2. Host has an ordinary file named packages.
+  const hostFileDir = setupHost();
+  writeFile(hostFileDir, 'packages', 'plain file');
+  const r2 = listModules({ cwd: hostFileDir, verifyFiles: true });
+  assert.equal(r2.ok, true);
+  assert.equal(r2.layout, 'legacy-v0.1');
+
+  // 3. Host has packages as a symlink to libs.
+  const hostPkgLinkDir = setupHost();
+  fs.mkdirSync(path.join(hostPkgLinkDir, 'libs'), { recursive: true });
+  fs.symlinkSync(path.join(hostPkgLinkDir, 'libs'), path.join(hostPkgLinkDir, 'packages'));
+  const r3 = listModules({ cwd: hostPkgLinkDir, verifyFiles: true });
+  assert.equal(r3.ok, true);
+  assert.equal(r3.layout, 'legacy-v0.1');
+
+  // 4. Host has packages/registry as a symlink to another directory.
+  const hostRegLinkDir = setupHost();
+  fs.mkdirSync(path.join(hostRegLinkDir, 'packages'), { recursive: true });
+  fs.mkdirSync(path.join(hostRegLinkDir, 'other'), { recursive: true });
+  fs.symlinkSync(path.join(hostRegLinkDir, 'other'), path.join(hostRegLinkDir, 'packages/registry'));
+  const r4 = listModules({ cwd: hostRegLinkDir, verifyFiles: true });
+  assert.equal(r4.ok, true);
+  assert.equal(r4.layout, 'legacy-v0.1');
+
+  // Empty/whitespace packageVersion still fails closed.
+  const emptyVerDir = makeTempDir(t, 'aiwf-n1-empty-');
+  writeFile(emptyVerDir, LEGACY_LOCKFILE_RELPATH, `${JSON.stringify({ ...buildLegacyLockfile(SHA256_OID), packageVersion: '   ' }, null, 2)}\n`);
+  assert.ok(listModules({ cwd: emptyVerDir }).problems.some((p) => p.code === 'LEGACY_LOCKFILE_INVALID'));
+});
+
+test('detects non-adjacent file-vs-directory prefix collisions in both local and vendored layouts ([8-F2])', () => {
+  const mkWrap = (modules) => ({
+    schema: MODULE_MANIFEST_SCHEMA,
+    version: '1.0.0',
+    distribution: 'ai-workflow',
+    distributionVersion: '0.2.0',
+    contractVersion: '1.0.0',
+    sourceCommit: null,
+    pin: null,
+    modules,
+  });
+
+  // Case 1 (local): pkg/a, pkg/a-b, pkg/a/c (intervening '-' sorts before '/').
+  const localIntervening = mkWrap([
+    {
+      name: 'one',
+      version: '1.0.0',
+      contractVersion: '1.0.0',
+      description: 'Local intervening collision test',
+      entrypoint: 'pkg/a',
+      dependencies: [],
+      files: [
+        { path: 'pkg/a', vendoredPath: 'v/one/a', sha256: '1'.repeat(64) },
+        { path: 'pkg/a-b', vendoredPath: 'v/one/ab', sha256: '2'.repeat(64) },
+        { path: 'pkg/a/c', vendoredPath: 'v/one/ac', sha256: '3'.repeat(64) },
+      ],
+    },
+  ]);
+  assert.ok(inspectModuleManifest(localIntervening).problems.some((p) => p.code === 'DUPLICATE_FILE' && p.message.includes('Local path prefix collision')));
+
+  // Case 2 (local, cross-module): module m owns pkg/a; module n owns pkg/a.mjs and pkg/a/c.
+  const localCross = mkWrap([
+    {
+      name: 'm',
+      version: '1.0.0',
+      contractVersion: '1.0.0',
+      description: 'Module m',
+      entrypoint: 'pkg/a',
+      dependencies: [],
+      files: [{ path: 'pkg/a', vendoredPath: 'v/m/a', sha256: '1'.repeat(64) }],
+    },
+    {
+      name: 'n',
+      version: '1.0.0',
+      contractVersion: '1.0.0',
+      description: 'Module n',
+      entrypoint: 'pkg/a.mjs',
+      dependencies: [],
+      files: [
+        { path: 'pkg/a.mjs', vendoredPath: 'v/n/amjs', sha256: '2'.repeat(64) },
+        { path: 'pkg/a/c', vendoredPath: 'v/n/ac', sha256: '3'.repeat(64) },
+      ],
+    },
+  ]);
+  assert.ok(inspectModuleManifest(localCross).problems.some((p) => p.code === 'DUPLICATE_FILE' && p.message.includes('Local path prefix collision')));
+
+  // Case 3 (vendored): distinct safe local paths, colliding non-adjacent vendored paths with '-'.
+  const vendoredIntervening = mkWrap([
+    {
+      name: 'one',
+      version: '1.0.0',
+      contractVersion: '1.0.0',
+      description: 'Vendored intervening collision test',
+      entrypoint: 'l/one/a',
+      dependencies: [],
+      files: [
+        { path: 'l/one/a', vendoredPath: 'v/a', sha256: '1'.repeat(64) },
+        { path: 'l/one/ab', vendoredPath: 'v/a-b', sha256: '2'.repeat(64) },
+        { path: 'l/one/ac', vendoredPath: 'v/a/c', sha256: '3'.repeat(64) },
+      ],
+    },
+  ]);
+  assert.ok(inspectModuleManifest(vendoredIntervening).problems.some((p) => p.code === 'DUPLICATE_FILE' && p.message.includes('Vendored path prefix collision')));
+
+  // Case 4 (vendored, cross-module): distinct local paths, colliding vendored paths with '.'.
+  const vendoredCross = mkWrap([
+    {
+      name: 'm',
+      version: '1.0.0',
+      contractVersion: '1.0.0',
+      description: 'Module m vendored',
+      entrypoint: 'l/m/a',
+      dependencies: [],
+      files: [{ path: 'l/m/a', vendoredPath: 'v/a', sha256: '1'.repeat(64) }],
+    },
+    {
+      name: 'n',
+      version: '1.0.0',
+      contractVersion: '1.0.0',
+      description: 'Module n vendored',
+      entrypoint: 'l/n/amjs',
+      dependencies: [],
+      files: [
+        { path: 'l/n/amjs', vendoredPath: 'v/a.mjs', sha256: '2'.repeat(64) },
+        { path: 'l/n/ac', vendoredPath: 'v/a/c', sha256: '3'.repeat(64) },
+      ],
+    },
+  ]);
+  assert.ok(inspectModuleManifest(vendoredCross).problems.some((p) => p.code === 'DUPLICATE_FILE' && p.message.includes('Vendored path prefix collision')));
+});
+
+test('resolveTrustedModuleFile enforces hash verification and exact execute-bit parity directly ([8-F3], [8-N6])', (t) => {
+  const dir = makeTempDir(t, 'aiwf-resolver-integrity-');
+  const scriptContent = '#!/bin/sh\necho ok\n';
+  const script = writeFile(dir, 'packages/tool/run.sh', scriptContent, { executable: true });
+  const dataContent = '// data\nexport const x = 1;\n';
+  const data = writeFile(dir, 'packages/tool/data.mjs', dataContent, { executable: false });
+
+  const manifest = {
+    schema: MODULE_MANIFEST_SCHEMA,
+    version: '1.0.0',
+    distribution: 'ai-workflow',
+    distributionVersion: '0.2.0',
+    contractVersion: '1.0.0',
+    sourceCommit: null,
+    pin: null,
+    modules: [
+      {
+        name: 'tool',
+        version: '1.0.0',
+        contractVersion: '1.0.0',
+        description: 'Tool module for resolver integrity tests.',
+        entrypoint: 'packages/tool/run.sh',
+        dependencies: [],
+        files: [
+          { path: 'packages/tool/run.sh', sha256: script.hash, executable: true },
+          { path: 'packages/tool/data.mjs', sha256: data.hash, executable: false },
+        ],
+      },
+    ],
+  };
+
+  // Baseline valid resolution.
+  assert.equal(resolveTrustedModuleFile({ rootDir: dir, manifest, moduleName: 'tool', filePath: 'packages/tool/run.sh' }).verified, true);
+  assert.equal(resolveTrustedModuleFile({ rootDir: dir, manifest, moduleName: 'tool', filePath: 'packages/tool/data.mjs' }).verified, true);
+
+  // Missing execute bit on executable: true file -> MODE_MISMATCH.
+  fs.chmodSync(script.abs, 0o644);
+  assert.throws(
+    () => resolveTrustedModuleFile({ rootDir: dir, manifest, moduleName: 'tool', filePath: 'packages/tool/run.sh' }),
+    (err) => err instanceof RegistryValidationError && err.code === 'MODE_MISMATCH',
+  );
+  fs.chmodSync(script.abs, 0o755);
+
+  // Unexpected execute bit on executable: false file -> MODE_MISMATCH in both inventory and resolver ([8-N6]).
+  fs.chmodSync(data.abs, 0o755);
+  assert.ok(verifyDistributionInventory({ rootDir: dir, manifest, layout: 'local' }).problems.some((p) => p.code === 'MODE_MISMATCH'));
+  assert.throws(
+    () => resolveTrustedModuleFile({ rootDir: dir, manifest, moduleName: 'tool', filePath: 'packages/tool/data.mjs' }),
+    (err) => err instanceof RegistryValidationError && err.code === 'MODE_MISMATCH',
+  );
+  fs.chmodSync(data.abs, 0o644);
+
+  // Tampered file content -> HASH_MISMATCH directly from resolver.
+  fs.writeFileSync(data.abs, '// tampered content\n');
+  assert.throws(
+    () => resolveTrustedModuleFile({ rootDir: dir, manifest, moduleName: 'tool', filePath: 'packages/tool/data.mjs' }),
+    (err) => err instanceof RegistryValidationError && err.code === 'HASH_MISMATCH',
+  );
+
+  // Explicit verifyHash: false skips hash check and marks verified: false.
+  const unverified = resolveTrustedModuleFile({
+    rootDir: dir,
+    manifest,
+    moduleName: 'tool',
+    filePath: 'packages/tool/data.mjs',
+    verifyHash: false,
+  });
+  assert.equal(unverified.verified, false);
+});
+
+test('compareModuleInventories detects description changes ([8-N4]) and handles 20,000-module chains without RangeError ([8-N5])', (t) => {
+  const dir = makeTempDir(t, 'aiwf-n4-n5-');
+  const { manifest: baseline } = buildTwoModuleFixture(dir, { layout: 'local' });
+
+  // Description-only change without version bump fails closed.
+  const descUnbumped = structuredClone(baseline);
+  descUnbumped.modules.find((m) => m.name === 'alpha').description = 'Updated description.';
+  assert.ok(compareModuleInventories(baseline, descUnbumped).problems.some((p) => p.code === 'HASH_MISMATCH'));
+
+  // Description change with patch bump is classified as patched, not unchanged.
+  const descBumped = structuredClone(descUnbumped);
+  descBumped.modules.find((m) => m.name === 'alpha').version = '1.0.1';
+  const bumpedDiff = compareModuleInventories(baseline, descBumped);
+  assert.equal(bumpedDiff.ok, true);
+  assert.deepEqual(bumpedDiff.patched, ['alpha']);
+  assert.deepEqual(bumpedDiff.unchanged, ['beta']);
+
+  // Deep 20,000-module linear dependency chain must not overflow the call stack.
+  const count = 20000;
+  const chainModules = [];
+  for (let i = 0; i < count; i += 1) {
+    const name = `m${i}`;
+    chainModules.push({
+      name,
+      version: '1.0.0',
+      contractVersion: '1.0.0',
+      description: `Chain ${i}`,
+      entrypoint: `packages/${name}/index.mjs`,
+      dependencies: i > 0 ? [{ name: `m${i - 1}`, contractMajor: 1, minVersion: '1.0.0' }] : [],
+      files: [{ path: `packages/${name}/index.mjs`, sha256: 'd'.repeat(64), executable: false }],
+    });
+  }
+  const chainRes = inspectModuleManifest({
+    schema: MODULE_MANIFEST_SCHEMA,
+    version: '1.0.0',
+    distribution: 'ai-workflow',
+    distributionVersion: '0.2.0',
+    contractVersion: '1.0.0',
+    sourceCommit: null,
+    pin: null,
+    modules: chainModules,
+  });
+  assert.equal(chainRes.ok, true);
+  assert.equal(chainRes.loadOrder.length, count);
+  assert.equal(chainRes.loadOrder[0], 'm0');
+  assert.equal(chainRes.loadOrder[count - 1], `m${count - 1}`);
+});
+

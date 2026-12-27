@@ -1635,3 +1635,65 @@ test('cli modules list and doctor verify local layout, legacy v0.1 host compatib
   assert.match(modCheckFail.details.join('\n'), /UNKNOWN_MAJOR_VERSION/);
 });
 
+test('cli doctor keeps healthy v0.1 hosts readable despite host packages/ files, symlinks, or foreign manifest ([8-F1], [8-N1])', (t) => {
+  const mkHost = () => {
+    const dir = makeTempDir('aiwf-cli-f1-');
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    initGitRepo(dir, 'sha256');
+    const initRes = runCli(['init', '--cwd', dir]);
+    assert.equal(initRes.status, 0, initRes.stderr || initRes.stdout);
+    // Simulate a host installed from a pre-release source version ([8-N1]).
+    const lockPath = path.join(dir, '.collab/ai-workflow.lock.json');
+    const lock = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+    lock.packageVersion = '0.1.1-rc.1';
+    fs.writeFileSync(lockPath, `${JSON.stringify(lock, null, 2)}\n`);
+    return dir;
+  };
+
+  // Case 1: Host has its own packages/registry/manifest.json.
+  const hostManifest = mkHost();
+  fs.mkdirSync(path.join(hostManifest, 'packages/registry'), { recursive: true });
+  fs.writeFileSync(path.join(hostManifest, 'packages/registry/manifest.json'), JSON.stringify({ name: 'my-registry', version: '3.1.0' }));
+  const doc1 = runCli(['doctor', '--cwd', hostManifest, '--json']);
+  assert.equal(doc1.status, 0, doc1.stdout || doc1.stderr);
+  assert.equal(JSON.parse(doc1.stdout).checks.find((c) => c.id === 'modules.compat')?.status, 'pass');
+  assert.equal(JSON.parse(runCli(['modules', 'list', '--cwd', hostManifest, '--json']).stdout).layout, 'legacy-v0.1');
+
+  // Case 2: Host has an ordinary file named packages.
+  const hostFile = mkHost();
+  fs.writeFileSync(path.join(hostFile, 'packages'), 'host file');
+  const doc2 = runCli(['doctor', '--cwd', hostFile, '--json']);
+  assert.equal(doc2.status, 0, doc2.stdout || doc2.stderr);
+  assert.equal(JSON.parse(doc2.stdout).checks.find((c) => c.id === 'modules.compat')?.status, 'pass');
+
+  // Case 3: Host has packages symlinked to libs.
+  const hostPkgLink = mkHost();
+  fs.mkdirSync(path.join(hostPkgLink, 'libs'), { recursive: true });
+  fs.symlinkSync(path.join(hostPkgLink, 'libs'), path.join(hostPkgLink, 'packages'));
+  const doc3 = runCli(['doctor', '--cwd', hostPkgLink, '--json']);
+  assert.equal(doc3.status, 0, doc3.stdout || doc3.stderr);
+  assert.equal(JSON.parse(doc3.stdout).checks.find((c) => c.id === 'modules.compat')?.status, 'pass');
+
+  // Case 4: Host has packages/registry symlinked to another directory.
+  const hostRegLink = mkHost();
+  fs.mkdirSync(path.join(hostRegLink, 'packages'), { recursive: true });
+  fs.mkdirSync(path.join(hostRegLink, 'alt'), { recursive: true });
+  fs.symlinkSync(path.join(hostRegLink, 'alt'), path.join(hostRegLink, 'packages/registry'));
+  const doc4 = runCli(['doctor', '--cwd', hostRegLink, '--json']);
+  assert.equal(doc4.status, 0, doc4.stdout || doc4.stderr);
+  assert.equal(JSON.parse(doc4.stdout).checks.find((c) => c.id === 'modules.compat')?.status, 'pass');
+
+  // Case 5: Poisoned .collab/modules.manifest.json symlink STILL fails closed even with lockfile present.
+  const poisonHost = mkHost();
+  const outsideTarget = path.join(makeTempDir('aiwf-cli-f1-out-'), 'fake.json');
+  t.after(() => fs.rmSync(path.dirname(outsideTarget), { recursive: true, force: true }));
+  fs.writeFileSync(outsideTarget, '{}');
+  fs.symlinkSync(outsideTarget, path.join(poisonHost, '.collab/modules.manifest.json'));
+  const poisonDoc = runCli(['doctor', '--cwd', poisonHost, '--json']);
+  assert.equal(poisonDoc.status, 1);
+  const poisonCheck = JSON.parse(poisonDoc.stdout).checks.find((c) => c.id === 'modules.compat');
+  assert.equal(poisonCheck?.status, 'fail');
+  assert.match(poisonCheck.details.join('\n'), /SYMLINK_FORBIDDEN/);
+});
+
+

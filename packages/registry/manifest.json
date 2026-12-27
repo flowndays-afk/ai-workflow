@@ -54,13 +54,13 @@
         {
           "path": "packages/registry/README.md",
           "vendoredPath": "scripts/collab/registry/README.md",
-          "sha256": "991b84551a14be7de3a26fe08650611dabd364f2b3ab0f10098647c6211d9a47",
+          "sha256": "1d09befd35b924d31344563781481599aea7f82d373154429919d1bfb4eea985",
           "executable": false
         },
         {
           "path": "packages/registry/index.mjs",
           "vendoredPath": "scripts/collab/registry/index.mjs",
-          "sha256": "9c496187f2c316cf6899e2a252aa77940d774c98942f96b29850a8d13af47748",
+          "sha256": "29c79e50f6a651d5a29a4ffb72b06c01bba6f0bd5703d5fdc08973b79aad6330",
           "executable": false
         }
       ]

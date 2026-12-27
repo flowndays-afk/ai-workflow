@@ -300,13 +300,17 @@ function readRegularFileNoEscape(realRoot, relPath, label, moduleName = null) {
 }
 
 function findPrefixCollisions(paths) {
-  const sorted = Array.from(paths).sort(codeUnitCompare);
+  const pathSet = paths instanceof Set ? paths : new Set(paths);
+  const sorted = Array.from(pathSet).sort(codeUnitCompare);
   const collisions = [];
-  for (let i = 0; i < sorted.length - 1; i += 1) {
-    const cur = sorted[i];
-    const next = sorted[i + 1];
-    if (next.startsWith(`${cur}/`)) {
-      collisions.push([cur, next]);
+  for (const p of sorted) {
+    let idx = p.indexOf('/');
+    while (idx !== -1) {
+      const ancestor = p.slice(0, idx);
+      if (pathSet.has(ancestor)) {
+        collisions.push([ancestor, p]);
+      }
+      idx = p.indexOf('/', idx + 1);
     }
   }
   return collisions;
@@ -319,33 +323,42 @@ function findDependencyCycle(moduleMap) {
   const BLACK = 2;
   const color = new Map(names.map((n) => [n, WHITE]));
   const stack = [];
+  const stackIndex = new Map();
 
-  function dfs(name) {
-    color.set(name, GRAY);
-    stack.push(name);
-    const mod = moduleMap.get(name);
-    const deps = [...mod.dependencies].sort((a, b) => codeUnitCompare(a.name, b.name));
-    for (const dep of deps) {
+  for (const rootName of names) {
+    if (color.get(rootName) !== WHITE) continue;
+    const rootDeps = [...moduleMap.get(rootName).dependencies]
+      .sort((a, b) => codeUnitCompare(a.name, b.name));
+    color.set(rootName, GRAY);
+    stackIndex.set(rootName, stack.length);
+    stack.push(rootName);
+    const frames = [{ name: rootName, deps: rootDeps, nextDep: 0 }];
+
+    while (frames.length > 0) {
+      const frame = frames[frames.length - 1];
+      if (frame.nextDep >= frame.deps.length) {
+        frames.pop();
+        stack.pop();
+        stackIndex.delete(frame.name);
+        color.set(frame.name, BLACK);
+        continue;
+      }
+      const dep = frame.deps[frame.nextDep];
+      frame.nextDep += 1;
       if (!moduleMap.has(dep.name)) continue;
       const depColor = color.get(dep.name);
       if (depColor === GRAY) {
-        const idx = stack.indexOf(dep.name);
+        const idx = stackIndex.get(dep.name);
         return [...stack.slice(idx), dep.name];
       }
       if (depColor === WHITE) {
-        const found = dfs(dep.name);
-        if (found) return found;
+        const nextDeps = [...moduleMap.get(dep.name).dependencies]
+          .sort((a, b) => codeUnitCompare(a.name, b.name));
+        color.set(dep.name, GRAY);
+        stackIndex.set(dep.name, stack.length);
+        stack.push(dep.name);
+        frames.push({ name: dep.name, deps: nextDeps, nextDep: 0 });
       }
-    }
-    stack.pop();
-    color.set(name, BLACK);
-    return null;
-  }
-
-  for (const name of names) {
-    if (color.get(name) === WHITE) {
-      const cycle = dfs(name);
-      if (cycle) return cycle;
     }
   }
   return null;
@@ -920,10 +933,11 @@ export function verifyDistributionInventory({
         modProblems.push(readRes.problem);
         continue;
       }
-      if (entry.executable && (readRes.lst.mode & 0o111) === 0) {
+      const actualExec = (readRes.lst.mode & 0o111) !== 0;
+      if (actualExec !== entry.executable) {
         modProblems.push(makeProblem(
           'MODE_MISMATCH',
-          `Module "${mod.name}" file "${relPath}" is missing required executable bit`,
+          `Module "${mod.name}" file "${relPath}" mode mismatch (${actualExec ? '0755' : '0644'} != ${entry.executable ? '0755' : '0644'})`,
           relPath,
           mod.name,
         ));
@@ -1021,8 +1035,14 @@ export function resolveTrustedModuleFile({
     fail(readRes.problem.code, readRes.problem.message, readRes.problem.field, mod.name);
   }
 
-  if (entry.executable && (readRes.lst.mode & 0o111) === 0) {
-    fail('MODE_MISMATCH', `Module "${mod.name}" file "${targetRel}" is missing required executable bit`, targetRel, mod.name);
+  const actualExec = (readRes.lst.mode & 0o111) !== 0;
+  if (actualExec !== entry.executable) {
+    fail(
+      'MODE_MISMATCH',
+      `Module "${mod.name}" file "${targetRel}" mode mismatch (${actualExec ? '0755' : '0644'} != ${entry.executable ? '0755' : '0644'})`,
+      targetRel,
+      mod.name,
+    );
   }
 
   const actualHash = sha256Buffer(readRes.buf);
@@ -1103,11 +1123,8 @@ function inspectLegacyV01Lockfile(realRoot, relPath = LEGACY_LOCKFILE_RELPATH) {
         'lockfile.schemaVersion',
       ));
     }
-    const pkgVer = typeof lock.packageVersion === 'string'
-      ? tryParseSemver(lock.packageVersion)
-      : { ok: false, error: 'packageVersion must be a semver string' };
-    if (!pkgVer.ok) {
-      problems.push(makeProblem('LEGACY_LOCKFILE_INVALID', `Invalid legacy lockfile packageVersion: ${pkgVer.error}`, 'lockfile.packageVersion'));
+    if (typeof lock.packageVersion !== 'string' || lock.packageVersion.trim().length === 0) {
+      problems.push(makeProblem('LEGACY_LOCKFILE_INVALID', `Invalid or missing legacy lockfile packageVersion: ${safeDisplay(lock.packageVersion)}`, 'lockfile.packageVersion'));
     }
     if (lock.sourceCommit !== null && !isCommitOid(lock.sourceCommit)) {
       problems.push(makeProblem(
@@ -1395,20 +1412,22 @@ export function listModules({
     return readAndVerifyManifestAtPath(realRoot, VENDORED_MANIFEST_RELPATH, 'vendored', verifyFiles, supportedContractMajor);
   }
 
-  // Deterministic auto-detect precedence: vendored -> local -> legacy-v0.1 -> none.
+  // Deterministic auto-detect precedence: vendored -> legacy-v0.1 -> local -> none.
+  // Checking the v0.1 lockfile before packages/registry/manifest.json ensures a host's
+  // own packages/ directory never breaks legacy v0.1 installs (ai-workflow refuses self-vendoring).
   const vendoredProbe = lstatNoSymlinkAncestors(realRoot, VENDORED_MANIFEST_RELPATH);
   if (vendoredProbe.state !== 'missing') {
     return readAndVerifyManifestAtPath(realRoot, VENDORED_MANIFEST_RELPATH, 'vendored', verifyFiles, supportedContractMajor);
   }
 
-  const localProbe = lstatNoSymlinkAncestors(realRoot, LOCAL_MANIFEST_RELPATH);
-  if (localProbe.state !== 'missing') {
-    return readAndVerifyManifestAtPath(realRoot, LOCAL_MANIFEST_RELPATH, 'local', verifyFiles, supportedContractMajor);
-  }
-
   const legacyProbe = lstatNoSymlinkAncestors(realRoot, LEGACY_LOCKFILE_RELPATH);
   if (legacyProbe.state !== 'missing') {
     return inspectLegacyV01Lockfile(realRoot, LEGACY_LOCKFILE_RELPATH);
+  }
+
+  const localProbe = lstatNoSymlinkAncestors(realRoot, LOCAL_MANIFEST_RELPATH);
+  if (localProbe.state !== 'missing') {
+    return readAndVerifyManifestAtPath(realRoot, LOCAL_MANIFEST_RELPATH, 'local', verifyFiles, supportedContractMajor);
   }
 
   return Object.freeze({
@@ -1431,6 +1450,7 @@ function moduleFingerprint(mod) {
     name: mod.name,
     version: mod.version,
     contractVersion: mod.contractVersion,
+    description: mod.description,
     entrypoint: mod.entrypoint,
     vendoredEntrypoint: mod.vendoredEntrypoint,
     dependencies: mod.dependencies,

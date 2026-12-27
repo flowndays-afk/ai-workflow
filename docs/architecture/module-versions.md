@@ -37,15 +37,15 @@ Each module entry declares:
 `listModules()` selects the layout deterministically in this order (unless `--layout` or `--manifest` is explicitly passed):
 
 1. **`vendored`**: `.collab/modules.manifest.json` — resolves each file strictly via `vendoredPath` (falling back to `path` if `vendoredPath` is omitted in the manifest).
-2. **`local`**: `packages/registry/manifest.json` — resolves each file strictly via `path`.
-3. **`legacy-v0.1`**: `.collab/ai-workflow.lock.json` (`schemaVersion: 1`) — read-only compatibility view for existing `v0.1` host installs that do not yet carry a `v0.2` module manifest.
+2. **`legacy-v0.1`**: `.collab/ai-workflow.lock.json` (`schemaVersion: 1`) — read-only compatibility view for existing `v0.1` host installs that do not yet carry a `v0.2` module manifest. Probed before `local` so a host repository's own `packages/` directory (or symlinks under `packages/`) never breaks `doctor` on a `v0.1` install; an `ai-workflow` source checkout has no `.collab/ai-workflow.lock.json` because self-vendoring is refused.
+3. **`local`**: `packages/registry/manifest.json` — resolves each file strictly via `path` (also selectable explicitly with `--layout local`).
 4. **`none`**: Neither a module manifest nor a `v0.1` lockfile is present (`doctor` reports `WARN`).
 
 ### Fail-Closed Security Invariants
 
 - **No fallthrough on poisoned paths**: If a higher-precedence manifest path (or any parent directory) exists as a symlink, directory, or unreadable entry, auto-detection fails closed immediately rather than falling through to a lower-precedence layout.
-- **No root escape**: All relative paths must be normalized POSIX paths (no `..`, leading `/`, drive letters, backslashes, NUL bytes, `./`, trailing `/`, or `//`). Before reading any file, `packages/registry` rejects symlink ancestors via `lstat`, verifies `realpath` remains strictly inside the selected root directory, checks regular-file type, enforces `executable` bits, and verifies the SHA-256 digest.
-- **No duplicate or colliding ownership**: Duplicate module names, duplicate local or vendored file paths within or across modules, and file-vs-directory prefix collisions are rejected.
+- **No root escape**: All relative paths must be normalized POSIX paths (no `..`, leading `/`, drive letters, backslashes, NUL bytes, `./`, trailing `/`, or `//`). Before reading any file, `packages/registry` rejects symlink ancestors via `lstat`, verifies `realpath` remains strictly inside the selected root directory, checks regular-file type, enforces exact `executable` bit parity, and verifies the SHA-256 digest.
+- **No duplicate or colliding ownership**: Duplicate module names, duplicate local or vendored file paths within or across modules, and file-vs-directory prefix collisions (including non-adjacent paths with intervening `-` or `.`) are rejected.
 - **Compatibility before resolution/execution**: `resolveTrustedModuleFile()` validates the entire manifest, dependency graph, cycle check, and contract majors before returning any file path.
 - **Strictly read-only**: `packages/registry` imports only `node:crypto`, `node:fs`, `node:path`, and `packages/contracts/index.mjs`. It performs zero writes, zero network calls, zero subprocesses, and zero dynamic `import()` or plugin execution.
 
@@ -60,8 +60,8 @@ Each module entry declares:
 | `DUPLICATE_MODULE` | Duplicate module name or duplicate dependency name |
 | `DUPLICATE_FILE` | Duplicate file path or file-vs-directory prefix collision in `local` or `vendored` layout |
 | `MISSING_FILE` | Declared file, entrypoint, or requested root/module path is absent |
-| `HASH_MISMATCH` | File SHA-256 does not match the pinned manifest digest (or content changed without a version bump in `compareModuleInventories`) |
-| `MODE_MISMATCH` | File declared `executable: true` lacks execute permission bits |
+| `HASH_MISMATCH` | File SHA-256 does not match the pinned manifest digest (or content/metadata changed without a version bump in `compareModuleInventories`) |
+| `MODE_MISMATCH` | File execute permission bits do not match the manifest `executable` flag (missing `+x` when `true`, or unexpected `+x` when `false`) |
 | `PATH_TRAVERSAL` | Non-normalized/unsafe relative path or resolved `realpath` escaping the selected root |
 | `SYMLINK_FORBIDDEN` | Target file or ancestor directory is a symlink |
 | `NOT_REGULAR_FILE` | Target path is not a regular file (or parent is not a directory) |
@@ -75,19 +75,21 @@ Each module entry declares:
 
 ```sh
 # Inspect the current repository or a target host directory (read-only)
-node bin/cli.mjs modules list --cwd <dir>
-node bin/cli.mjs modules list --cwd <dir> --layout local --json
-node bin/cli.mjs modules list --cwd <dir> --layout vendored --manifest .collab/modules.manifest.json --json
+node bin/cli.mjs modules list --cwd <repo-root>
+node bin/cli.mjs modules list --cwd <repo-root> --layout local --json
+node bin/cli.mjs modules list --cwd <repo-root> --layout vendored --manifest .collab/modules.manifest.json --json
 
 # Health check (includes read-only modules.compat check)
-node bin/cli.mjs doctor --cwd <dir>
+node bin/cli.mjs doctor --cwd <repo-root>
 ```
+
+`--cwd` must point to the repository root; running `modules list` from a subdirectory without `--cwd <repo-root>` prints `MODULES_NONE` because manifest/lockfile paths are probed relative to the selected root.
 
 Subcommands other than `list` (for example, `upgrade`, `install`, `publish`, or `exec`) fail closed. There is no remote plugin execution, publishing, or automatic upgrade.
 
 ### Legacy `v0.1` Host Compatibility
 
-Existing `v0.1` host installs created by `ai-workflow init` have `.collab/ai-workflow.lock.json` (`schemaVersion: 1`) and no module manifest. Both `ai-workflow modules list` and `ai-workflow doctor` treat them as readable, read-only `legacy-v0.1` installs as long as the lockfile schema, paths, OIDs (40-hex SHA-1 or 64-hex SHA-256), and SHA-256 entries are valid and free of symlinks.
+Existing `v0.1` host installs created by `ai-workflow init` have `.collab/ai-workflow.lock.json` (`schemaVersion: 1`) and no module manifest. Both `ai-workflow modules list` and `ai-workflow doctor` treat them as readable, read-only `legacy-v0.1` installs as long as the lockfile schema, paths, OIDs (40-hex SHA-1 or 64-hex SHA-256), and SHA-256 entries are valid and free of symlinks. Any non-empty `packageVersion` (matching the `v0.1` lockfile validator, including pre-release tags such as `0.1.1-rc.1`) is accepted.
 
 ## Compatible One-Module Patch Workflow
 
@@ -95,7 +97,7 @@ Because dependency constraints are expressed as `{ name, contractMajor, minVersi
 
 1. Patch a single module (for example, `contracts` `1.0.0` -> `1.0.1`, or `registry` `1.0.0` -> `1.0.1`).
 2. Update only that module's `version` and changed file `sha256` entries in `manifest.json`.
-3. Leave unchanged peer modules completely untouched (same `version`, `contractVersion`, `dependencies`, and file digests).
+3. Leave unchanged peer modules completely untouched (same `version`, `contractVersion`, `description`, `dependencies`, and file digests).
 4. Verify with `compareModuleInventories(baseline, candidate)`:
    - Unchanged peers appear in `unchanged` with byte-for-byte identical metadata and hashes.
    - The patched module appears in `patched`.
@@ -111,7 +113,7 @@ All rollback operations stay under human approval and preserve Git ledger histor
 1. **Before merge**: Close the candidate PR without merging and keep the existing approved `SELF_HOST_PIN`.
 2. **After merge (repository rollback)**: Revert the offending PR on `main` through an independent review PR (in reverse dependency order if multiple module PRs landed). Do not rewrite or force-push `main`, `work-orders`, or `plan-ids`.
 3. **Runtime pin**: Retain the last owner-approved `SELF_HOST_PIN` (`2ed7e69b604e7064a577e7868e5f28599951b7664552be298ea5973160a7c6ef` or newer) while investigating or reverting.
-4. **Vendored host rollback**: Re-run `ai-workflow sync --pin <last-known-good-commit>` against the previous approved `ai-workflow` commit (restoring the matching `.collab/ai-workflow.lock.json` and vendored files), then confirm `ai-workflow doctor` and `ai-workflow modules list` both pass with zero failures.
+4. **Vendored host rollback**: Re-run `ai-workflow sync --pin <last-known-good-commit>` against the previous approved `ai-workflow` commit (restoring the matching `.collab/ai-workflow.lock.json` and vendored files). Note that `sync --pin` does **not** touch `.collab/modules.manifest.json`; if the host has one, restore the known-good `.collab/modules.manifest.json` or remove it explicitly before confirming `ai-workflow doctor` and `ai-workflow modules list` both pass with zero failures.
 5. **Known-good set verification**: Confirm every module hash matches the known-good `manifest.json` before re-enabling workflow operations.
 
 ## Known Limitations
