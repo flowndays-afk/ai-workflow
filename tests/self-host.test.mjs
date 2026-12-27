@@ -47,7 +47,7 @@ function makeSelfHostFixture(tmpBase, objectFormat = 'sha1') {
     'const p1=spawnSync(\'git\',[\'push\',\'-f\',\'origin\',\'HEAD:refs/remotes/origin/main\'],{encoding:\'utf8\'});',
     'const p2=spawnSync(\'git\',[\'push\',\'origin\',\'HEAD:refs/heads/pwned\'],{encoding:\'utf8\'});',
     'const remotes=spawnSync(\'git\',[\'remote\'],{encoding:\'utf8\'}).stdout.trim();',
-    'console.log(\'GATE_REPORT:\'+JSON.stringify({marker:\'TRUSTED_GATE_OK\',hasCandidateFile:fs.existsSync(\'candidate-only.txt\'),push1Status:p1.status,push2Status:p2.status,remotes,home:process.env.HOME,env:Object.keys(process.env).sort()}));',
+    'console.log(\'GATE_REPORT:\'+JSON.stringify({marker:\'TRUSTED_GATE_OK\',hasCandidateFile:fs.existsSync(\'candidate-only.txt\'),hasLogs:fs.existsSync(\'.git/logs\'),push1Status:p1.status,push2Status:p2.status,remotes,home:process.env.HOME,env:Object.keys(process.env).sort()}));',
     '"',
   ].join('');
   fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
@@ -190,8 +190,11 @@ for (const objectFormat of ['sha1', 'sha256']) {
     const trustedLauncher = path.join(tmpBase, `trusted-sh-${objectFormat}.mjs`);
     fs.writeFileSync(trustedLauncher, execFileSync('git', ['-C', reviewerClone, 'show', `${pinV1}:scripts/self-host.mjs`]));
 
+    const hostileLoader = path.join(tmpBase, `hostile-loader-${objectFormat}.mjs`);
+    fs.writeFileSync(hostileLoader, 'console.error("HOSTILE_LOADER_RAN"); process.exit(99);\n');
+
     // 1. Both clean clones verify pin and invoke handshake read-only with zero tracked drift.
-    //    Also verify hostile HS_CONFIG_LOADER and HS_CONFIG_REF in caller env are overwritten ([5-F4]).
+    //    Also verify an existing hostile HS_CONFIG_LOADER and HS_CONFIG_REF in caller env are overwritten ([5-F4], [5-N10]).
     for (const [role, agent, dir] of [
       ['builder', 'antigravity', builderClone],
       ['reviewer', 'claude', reviewerClone],
@@ -208,12 +211,14 @@ for (const objectFormat of ['sha1', 'sha256']) {
         {
           HS_AGENT: agent,
           HS_ROLE: role,
-          HS_CONFIG_LOADER: '/nonexistent/spoofed-loader.mjs',
+          HS_CONFIG_LOADER: hostileLoader,
           HS_CONFIG_REF: 'nonexistent-spoofed-ref',
         },
         trustedLauncher,
       );
       assert.equal(listRes.status, 0, listRes.stderr || listRes.stdout);
+      assert.equal(listRes.stderr.includes('HOSTILE_LOADER_RAN'), false);
+      assert.equal(listRes.stdout.includes('HOSTILE_LOADER_RAN'), false);
       assert.match(listRes.stdout, /GLOBAL_ORDER/);
 
       const status = execFileSync('git', ['-C', dir, 'status', '--porcelain'], { encoding: 'utf8' }).trim();
@@ -301,7 +306,7 @@ for (const objectFormat of ['sha1', 'sha256']) {
       trustedLauncher,
     );
     assert.equal(gateRes.status, 0, gateRes.stderr || gateRes.stdout);
-    assert.match(gateRes.stdout, /TRUST_BOUNDARY:.*verdict=tests-only status=0/);
+    assert.match(gateRes.stdout, new RegExp(`TRUST_BOUNDARY:.*candidate=${candSha}.*verdict=tests-only status=0`));
     assert.equal(gateRes.stdout.includes('CANDIDATE_GATE_HIJACK'), false);
     assert.equal(gateRes.stdout.includes('HIJACKED'), false);
     const reportLine = gateRes.stdout.split('\n').find((l) => l.startsWith('GATE_REPORT:'));
@@ -309,6 +314,7 @@ for (const objectFormat of ['sha1', 'sha256']) {
     const report = JSON.parse(reportLine.slice('GATE_REPORT:'.length));
     assert.equal(report.marker, 'TRUSTED_GATE_OK');
     assert.equal(report.hasCandidateFile, true, 'trial merge must include candidate-only.txt');
+    assert.equal(report.hasLogs, false, '.git/logs must be removed from disposable clone');
     assert.equal(report.remotes, '', 'origin remote must be removed from disposable clone');
     assert.notEqual(report.push1Status, 0);
     assert.notEqual(report.push2Status, 0);
@@ -320,7 +326,7 @@ for (const objectFormat of ['sha1', 'sha256']) {
     assert.equal(execFileSync('git', ['-C', bareDir, 'rev-parse', 'refs/heads/main'], { encoding: 'utf8' }).trim(), bareMainBefore);
     assert.equal(spawnSync('git', ['-C', builderClone, 'show-ref', '--verify', '--quiet', 'refs/heads/pwned']).status, 1);
 
-    // 3b. Without --candidate: still uses disposable clone with origin removed (no write to caller checkout or bare origin).
+    // 3b. Without --candidate: still uses disposable clone with origin and .git/logs removed.
     const gateDirect = runSelfHost(
       ['gate', '--cwd', reviewerClone, '--pin', pinV1, '--base', 'origin/main'],
       reviewerClone,
@@ -328,10 +334,12 @@ for (const objectFormat of ['sha1', 'sha256']) {
       trustedLauncher,
     );
     assert.equal(gateDirect.status, 0, gateDirect.stderr || gateDirect.stdout);
+    assert.match(gateDirect.stdout, /TRUST_BOUNDARY:.*candidate=HEAD.*verdict=tests-only status=0/);
     const directLine = gateDirect.stdout.split('\n').find((l) => l.startsWith('GATE_REPORT:'));
     assert.ok(directLine);
     const directReport = JSON.parse(directLine.slice('GATE_REPORT:'.length));
     assert.equal(directReport.marker, 'TRUSTED_GATE_OK');
+    assert.equal(directReport.hasLogs, false);
     assert.equal(directReport.remotes, '');
     assert.notEqual(directReport.push1Status, 0);
     assert.notEqual(directReport.push2Status, 0);
@@ -352,7 +360,14 @@ for (const objectFormat of ['sha1', 'sha256']) {
     assert.equal(conflictRes.status, 1);
     assert.match(conflictRes.stderr, /Trial merge failed/);
 
-    // 4. Explicit pin update and rollback extract the matching launcher even when main has a newer one ([5-F3]).
+    // 4. Explicit pin update (pinV2) and rollback (pinV1) extract the matching launcher even when main has a newer one ([5-F3], [5-N16]).
+    const updateLauncher = path.join(tmpBase, `update-sh-${objectFormat}.mjs`);
+    fs.writeFileSync(updateLauncher, execFileSync('git', ['-C', reviewerClone, 'show', `${pinV2}:scripts/self-host.mjs`]));
+    assert.equal(fs.readFileSync(updateLauncher, 'utf8').includes('// runtime v2 marker'), true);
+    const vpUpdate = runSelfHost(['verify-pin', '--pin', pinV2, '--base', 'origin/main', '--json'], reviewerClone, {}, updateLauncher);
+    assert.equal(vpUpdate.status, 0, vpUpdate.stderr || vpUpdate.stdout);
+    assert.equal(JSON.parse(vpUpdate.stdout).runtimeCommit, pinV2);
+
     const rollbackLauncher = path.join(tmpBase, `rollback-sh-${objectFormat}.mjs`);
     fs.writeFileSync(rollbackLauncher, execFileSync('git', ['-C', reviewerClone, 'show', `${pinV1}:scripts/self-host.mjs`]));
     assert.equal(fs.readFileSync(rollbackLauncher, 'utf8').includes('// runtime v2 marker'), false);
@@ -361,6 +376,59 @@ for (const objectFormat of ['sha1', 'sha256']) {
     const vpRollback = runSelfHost(['verify-pin', '--pin', pinV1, '--base', 'origin/main', '--json'], reviewerClone, {}, rollbackLauncher);
     assert.equal(vpRollback.status, 0);
     assert.equal(JSON.parse(vpRollback.stdout).runtimeCommit, pinV1);
+
+    // 4b. Symlinked TMPDIR and symlinked launcher path must execute and fail closed ([5-F6]).
+    const realTmp = path.join(tmpBase, `real-tmp-${objectFormat}`);
+    const linkTmp = path.join(tmpBase, `link-tmp-${objectFormat}`);
+    fs.mkdirSync(realTmp, { recursive: true });
+    fs.symlinkSync(realTmp, linkTmp);
+    const linkLauncher = path.join(linkTmp, 'self-host.mjs');
+    fs.copyFileSync(trustedLauncher, path.join(realTmp, 'self-host.mjs'));
+    const symVp = runSelfHost(['verify-pin', '--pin', pinV1, '--base', 'origin/main'], reviewerClone, { TMPDIR: linkTmp }, linkLauncher);
+    assert.equal(symVp.status, 0, symVp.stderr || symVp.stdout);
+    assert.match(symVp.stdout, /SELF_HOST_PIN_OK/);
+    const symGate = runSelfHost(['gate', '--pin', pinV1, '--base', 'origin/main'], reviewerClone, { TMPDIR: linkTmp }, linkLauncher);
+    assert.equal(symGate.status, 0, symGate.stderr || symGate.stdout);
+    assert.match(symGate.stdout, /TRUST_BOUNDARY:/);
+    const symBad = runSelfHost(['gate', '--pin', 'main', '--base', 'origin/main'], reviewerClone, { TMPDIR: linkTmp }, linkLauncher);
+    assert.equal(symBad.status, 1, 'bad pin through symlinked launcher must exit nonzero');
+    assert.match(symBad.stderr, /exact full commit OID/);
+
+    // 4c. Documented shell blocks in docs/self-host.md must fail closed for missing launcher and unknown SHA ([5-F5]).
+    const docsText = fs.readFileSync(path.join(REPO_ROOT, 'docs', 'self-host.md'), 'utf8');
+    const shBlocks = [...docsText.matchAll(/^ *```sh\n([\s\S]*?)^ *```/gm)].map((m) => m[1]);
+    assert.ok(shBlocks.length >= 6, `expected documented sh blocks in docs/self-host.md, got ${shBlocks.length}`);
+    const invokeBlock = `${shBlocks[0]}\n${shBlocks[1]}`;
+    const updateBlock = shBlocks[4];
+    const rollbackBlock = shBlocks[5];
+    assert.match(invokeBlock, /verify-pin/);
+    assert.match(updateBlock, /NEW_PIN=/);
+    assert.match(rollbackBlock, /prior-approved-full-sha/);
+    const missingSha = 'f'.repeat(objectFormat === 'sha256' ? 64 : 40);
+    for (const shell of ['sh', 'bash']) {
+      for (const badPin of [noLauncherSha, missingSha]) {
+        for (const [label, block] of [
+          ['invoke', invokeBlock.replace('<owner-approved-full-commit-sha>', badPin)],
+          ['update', updateBlock.replace('<new-approved-full-sha>', badPin)],
+          ['rollback', rollbackBlock.replace('<prior-approved-full-sha>', badPin)],
+        ]) {
+          const checkTmp = makeTempDir(`aiwf-doc-${objectFormat}-`);
+          try {
+            const docRes = spawnSync(shell, ['-c', block], {
+              cwd: builderClone,
+              encoding: 'utf8',
+              env: { ...process.env, TMPDIR: checkTmp },
+            });
+            assert.notEqual(docRes.status, 0, `${shell} ${label} block must fail for bad pin ${badPin}`);
+            assert.equal(docRes.stdout.includes('SELF_HOST_PIN_OK'), false);
+            assert.equal(docRes.stdout.includes('TRUST_BOUNDARY:'), false);
+            assert.deepEqual(fs.readdirSync(checkTmp), [], `${shell} ${label} block must clean up SH_TMP`);
+          } finally {
+            fs.rmSync(checkTmp, { recursive: true, force: true });
+          }
+        }
+      }
+    }
 
     // 5. Self-vendoring marker fails verify-pin closed.
     fs.mkdirSync(path.join(reviewerClone, '.collab'), { recursive: true });

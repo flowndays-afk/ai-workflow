@@ -219,7 +219,7 @@ export function extractPinnedRuntime(runtimeRepo, pinOid) {
     throw new Error(`Pin mismatch: expected ${validPin}, resolved ${resolved}`);
   }
 
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-workflow-self-host-'));
+  const tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ai-workflow-self-host-')));
   fs.chmodSync(tmpDir, 0o700);
   try {
     for (const rel of RUNTIME_REQUIRED_FILES) {
@@ -397,7 +397,7 @@ export function runPinnedGate({
   checkNoSelfVendoring(hostDir);
 
   const rt = extractPinnedRuntime(rtRepo, validPin);
-  const isolatedRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-workflow-gate-env-'));
+  const isolatedRoot = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ai-workflow-gate-env-')));
   const isolatedHome = path.join(isolatedRoot, 'home');
   const isolatedTmp = path.join(isolatedRoot, 'tmp');
   fs.mkdirSync(isolatedHome, { recursive: true, mode: 0o700 });
@@ -439,8 +439,12 @@ export function runPinnedGate({
     } else {
       execFileSync('git', ['-C', tmpCloneDir, 'checkout', '--detach', '--quiet', checkoutCommit], { env: cloneEnv });
     }
-    // Remove origin so candidate code cannot push to or inspect the caller repository's config/credentials.
-    spawnSync('git', ['-C', tmpCloneDir, 'remote', 'remove', 'origin'], { env: cloneEnv, encoding: 'utf8' });
+    // Remove origin and reflogs so candidate code has no configured remote or clone-from path to push to.
+    const rmRemote = spawnSync('git', ['-C', tmpCloneDir, 'remote', 'remove', 'origin'], { env: cloneEnv, encoding: 'utf8' });
+    if (rmRemote.status !== 0) {
+      throw new Error(`Failed to remove origin from disposable gate clone: ${(rmRemote.stderr || '').trim()}`);
+    }
+    fs.rmSync(path.join(tmpCloneDir, '.git', 'logs'), { recursive: true, force: true });
 
     const isolatedEnv = buildIsolatedCandidateEnv(process.env, isolatedHome, isolatedTmp);
     const res = spawnSync('sh', ['-c', localGateCommand], {
@@ -516,7 +520,14 @@ Options:
 `;
 }
 
-const isEntrypoint = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+const isEntrypoint = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href;
+  } catch {
+    return false;
+  }
+})();
 if (isEntrypoint) {
   try {
     const { command, opts, passthrough } = parseCliArgs(process.argv.slice(2));
@@ -534,7 +545,7 @@ if (isEntrypoint) {
       process.exitCode = res.status;
     } else if (command === 'gate') {
       const res = runPinnedGate(opts);
-      console.log(`TRUST_BOUNDARY: runtime=${res.runtimeCommit} policy_base=${res.baseCommit} gate="${res.localGateCommand}" candidate_env=isolated verdict=tests-only status=${res.status}`);
+      console.log(`TRUST_BOUNDARY: runtime=${res.runtimeCommit} policy_base=${res.baseCommit} candidate=${res.candidateCommit ?? 'HEAD'} gate="${res.localGateCommand}" candidate_env=isolated verdict=tests-only status=${res.status}`);
       process.exitCode = res.status;
     }
   } catch (err) {

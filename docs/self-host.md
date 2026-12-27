@@ -22,7 +22,8 @@ set -eu
 export SELF_HOST_PIN=<owner-approved-full-commit-sha>
 SH_TMP=$(mktemp -d)
 trap 'rm -rf "$SH_TMP"' EXIT
-git show "$SELF_HOST_PIN:scripts/self-host.mjs" > "$SH_TMP/self-host.mjs" && test -s "$SH_TMP/self-host.mjs"
+git show "$SELF_HOST_PIN:scripts/self-host.mjs" > "$SH_TMP/self-host.mjs"
+test -s "$SH_TMP/self-host.mjs"
 ```
 
 1. **Verify the pin, host policy, and clean self-host layout (read-only)**:
@@ -52,16 +53,16 @@ git show "$SELF_HOST_PIN:scripts/self-host.mjs" > "$SH_TMP/self-host.mjs" && tes
      --base origin/main \
      --candidate origin/feat/plan-5-self-host
    ```
-   `gate` **always** runs inside a disposable `--no-hardlinks` clone with `origin` removed (trial-merging `--candidate` onto `--base`, or detaching at `HEAD` when `--candidate` is omitted), executes the trusted `ci.localGateCommand`, prints `verdict=tests-only`, and deletes the disposable directory on exit.
+   `gate` **always** runs inside a disposable `--no-hardlinks` clone with `origin` and `.git/logs` removed (trial-merging `--candidate` onto `--base`, or detaching at `HEAD` when `--candidate` is omitted), executes the trusted `ci.localGateCommand`, prints `verdict=tests-only`, and deletes the disposable directory on exit.
 
 ## Credential Isolation & Trust Boundary
 
 When executing the local gate, `scripts/self-host.mjs` distinguishes **testing candidate code** from **trusting its verdict**:
 
-- Candidate tests run inside a disposable clone with `origin` removed so candidate code cannot push to or inspect the caller repository's config or credentials.
+- Candidate tests run inside a disposable clone with `origin` and `.git/logs` removed so candidate code has no configured remote or clone reflog pointing to the caller repository.
 - The process environment uses a minimal allowlist (`PATH`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TERM`, `SHELL`, `USER`, `LOGNAME`, `TZ`), a fresh empty `HOME`, a fresh `TMPDIR`, `GIT_CONFIG_NOSYSTEM=1`, and `GIT_TERMINAL_PROMPT=0`.
 - Write credentials and governance tokens are stripped (`GITHUB_TOKEN`, `GH_TOKEN`, `SSH_AUTH_SOCK`, `GIT_ASKPASS`, `SSH_ASKPASS`, `NPM_TOKEN`, `NODE_AUTH_TOKEN`, `GIT_CONFIG_*`, `NPM_CONFIG_*`, `GH_*`, `GITHUB_*`, `HS_*`, `NODE_OPTIONS`, `NODE_PATH`, and any variable matching secret/token/password/key/credential patterns).
-- **Residual same-user risk**: Executing candidate `package.json` scripts and tests is **not** an OS-level sandbox. Code running as the same OS user can still attempt to read absolute paths, the account's real home from `/etc/passwd`, SSH keys, or ancestor process environments. For untrusted candidates, run `gate` under a dedicated credential-free user account or isolated container.
+- **Residual same-user risk**: Executing candidate `package.json` scripts and tests is **not** an OS-level sandbox. Code running as the same OS user can still attempt to read or write absolute paths (including locating the caller repository through other means), the account's real home from `/etc/passwd`, SSH keys, or ancestor process environments. For untrusted candidates, run `gate` under a dedicated credential-free user account or isolated container.
 - Because candidate `package.json` scripts and test files are executed to test candidate code, changes to `package.json`, `scripts/**`, `core/**`, `bin/**`, `config/**`, `.github/**`, and `workflow.config.json` are always protected (`forcedR3`) and must be audited as diffs by an independent reviewer before merge. A candidate script's exit status alone (`verdict=tests-only`) never authorizes a merge or promotes the trusted pin.
 
 ## Updating the Trusted Pin
@@ -74,7 +75,8 @@ When executing the local gate, `scripts/self-host.mjs` distinguishes **testing c
    NEW_PIN=<new-approved-full-sha>
    SH_TMP=$(mktemp -d)
    trap 'rm -rf "$SH_TMP"' EXIT
-   git show "$NEW_PIN:scripts/self-host.mjs" > "$SH_TMP/self-host.mjs" && test -s "$SH_TMP/self-host.mjs"
+   git show "$NEW_PIN:scripts/self-host.mjs" > "$SH_TMP/self-host.mjs"
+   test -s "$SH_TMP/self-host.mjs"
    node "$SH_TMP/self-host.mjs" verify-pin --cwd "$PWD" --pin "$NEW_PIN" --base origin/main
    ```
 4. Update `SELF_HOST_PIN` in operator/client sessions (never automate pin advancement from `HEAD`).
@@ -88,7 +90,8 @@ When executing the local gate, `scripts/self-host.mjs` distinguishes **testing c
    export SELF_HOST_PIN=<prior-approved-full-sha>
    SH_TMP=$(mktemp -d)
    trap 'rm -rf "$SH_TMP"' EXIT
-   git show "$SELF_HOST_PIN:scripts/self-host.mjs" > "$SH_TMP/self-host.mjs" && test -s "$SH_TMP/self-host.mjs"
+   git show "$SELF_HOST_PIN:scripts/self-host.mjs" > "$SH_TMP/self-host.mjs"
+   test -s "$SH_TMP/self-host.mjs"
    node "$SH_TMP/self-host.mjs" verify-pin --cwd "$PWD" --pin "$SELF_HOST_PIN" --base origin/main
    ```
 3. Continue running `run` and `gate` via `node "$SH_TMP/self-host.mjs"`. Revert any problematic PR through normal review on `main` without rewriting ledger history (`work-orders` / `plan-ids`).
