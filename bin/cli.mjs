@@ -674,9 +674,119 @@ function gitEnvWithFallbackIdentity(cwd) {
   return env;
 }
 
+function probeRef(cwd, fullRef) {
+  const res = spawnSync('git', ['-C', cwd, 'show-ref', '--verify', '--quiet', fullRef], {
+    encoding: 'utf8',
+  });
+  if (res.status === 0) return { state: 'exists', detail: null };
+  if (res.status === 1) return { state: 'missing', detail: null };
+  const detail = (res.stderr || res.error?.message || `git show-ref exited ${String(res.status)}`).trim();
+  return { state: 'error', detail };
+}
+
 function branchExists(cwd, branchName) {
-  const res = spawnSync('git', ['-C', cwd, 'show-ref', '--verify', '--quiet', `refs/heads/${branchName}`]);
-  return res.status === 0;
+  return probeRef(cwd, `refs/heads/${branchName}`).state === 'exists';
+}
+
+const PLAN_ID_BOOTSTRAP_SUBJECT = 'plan-id 0: bootstrap';
+const WORK_ORDERS_BOOTSTRAP_SUBJECT = '[ORDER:INIT] bootstrap';
+const PLAN_ID_SUBJECT_RE = /^plan-id 0*[0-9]+:/;
+const WORK_ORDER_SUBJECT_RE = /^\[ORDER:[A-Z_]+\](?:\s|$)/;
+
+function isGitWorkTree(cwd) {
+  return spawnSync('git', ['-C', cwd, 'rev-parse', '--is-inside-work-tree'], { encoding: 'utf8' }).status === 0;
+}
+
+function zeroOidForRepo(cwd) {
+  const fmt = execFileSync('git', ['-C', cwd, 'rev-parse', '--show-object-format'], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }).trim();
+  if (fmt === 'sha256') return '0'.repeat(64);
+  if (fmt === 'sha1') return '0'.repeat(40);
+  throw new Error(`Unsupported Git object format: ${fmt || 'unknown'}`);
+}
+
+function readRefTipSubject(cwd, fullRef) {
+  const res = spawnSync('git', ['-C', cwd, 'log', '-1', '--format=%s', fullRef], {
+    encoding: 'utf8',
+  });
+  if (res.status !== 0) {
+    return { ok: false, error: (res.stderr || '').trim() || 'unable to read tip commit subject' };
+  }
+  return { ok: true, subject: (res.stdout || '').replace(/\r?\n$/, '') };
+}
+
+function inspectLedgerRef(cwd, fullRef, displayName, kind) {
+  const probe = probeRef(cwd, fullRef);
+  if (probe.state === 'missing') {
+    return { exists: false, valid: true, ref: fullRef, displayName, subject: null, problem: null };
+  }
+  if (probe.state === 'error') {
+    return {
+      exists: true,
+      valid: false,
+      ref: fullRef,
+      displayName,
+      subject: null,
+      problem: `Malformed ${kind} ledger ref "${displayName}": ${probe.detail} (existing ref preserved; inspect with \`git show-ref ${fullRef}\` and \`git log -n 5 --oneline ${displayName}\`)`,
+    };
+  }
+  const tip = readRefTipSubject(cwd, fullRef);
+  if (!tip.ok) {
+    return {
+      exists: true,
+      valid: false,
+      ref: fullRef,
+      displayName,
+      subject: null,
+      problem: `Malformed ${kind} ledger ref "${displayName}": ${tip.error} (existing ref preserved; inspect with \`git log -n 5 --oneline ${displayName}\`)`,
+    };
+  }
+  const re = kind === 'plan-ids' ? PLAN_ID_SUBJECT_RE : WORK_ORDER_SUBJECT_RE;
+  const expected = kind === 'plan-ids' ? 'plan-id <N>: <title>' : '[ORDER:<TAG>] ...';
+  if (!re.test(tip.subject)) {
+    return {
+      exists: true,
+      valid: false,
+      ref: fullRef,
+      displayName,
+      subject: tip.subject,
+      problem: `Malformed ${kind} ledger ref "${displayName}": tip subject "${tip.subject}" does not match "${expected}" (existing ref preserved; inspect with \`git log -n 5 --oneline ${displayName}\`)`,
+    };
+  }
+  return { exists: true, valid: true, ref: fullRef, displayName, subject: tip.subject, problem: null };
+}
+
+function inspectSingleLedger(cwd, branchName, kind) {
+  const local = inspectLedgerRef(cwd, `refs/heads/${branchName}`, branchName, kind);
+  const remote = inspectLedgerRef(cwd, `refs/remotes/origin/${branchName}`, `origin/${branchName}`, kind);
+  const problems = [];
+  if (local.problem) problems.push(local.problem);
+  if (remote.problem) problems.push(remote.problem);
+  const exists = local.exists || remote.exists;
+  const existingLabel = local.exists ? branchName : (remote.exists ? `origin/${branchName}` : null);
+  return {
+    branchName,
+    exists,
+    valid: problems.length === 0,
+    existingLabel,
+    local,
+    remote,
+    problems,
+  };
+}
+
+function inspectLocalLedgers(cwd, config) {
+  const planIdsBranch = config?.branches?.planIds || 'plan-ids';
+  const ordersBranch = config?.branches?.orders || 'work-orders';
+  const planIds = inspectSingleLedger(cwd, planIdsBranch, 'plan-ids');
+  const orders = inspectSingleLedger(cwd, ordersBranch, 'work-orders');
+  const existing = [];
+  if (planIds.existingLabel) existing.push(planIds.existingLabel);
+  if (orders.existingLabel) existing.push(orders.existingLabel);
+  const problems = [...planIds.problems, ...orders.problems];
+  return { planIdsBranch, ordersBranch, planIds, orders, existing, problems };
 }
 
 function createOrphanBranch(cwd, branchName, files, message) {
@@ -685,25 +795,37 @@ function createOrphanBranch(cwd, branchName, files, message) {
   const tmpIdx = path.join(os.tmpdir(), `ai-workflow-idx-${process.pid}-${crypto.randomBytes(6).toString('hex')}`);
   const idxEnv = { ...env, GIT_INDEX_FILE: tmpIdx };
   try {
-    for (const [relPath, content] of Object.entries(files)) {
-      const hashRes = execFileSync('git', ['-C', cwd, 'hash-object', '-w', '--stdin'], {
-        input: content,
+    const fileEntries = Object.entries(files);
+    let treeHash;
+    if (fileEntries.length === 0) {
+      treeHash = execFileSync('git', ['-C', cwd, 'mktree'], {
+        input: '',
         encoding: 'utf8',
         env: idxEnv,
       }).trim();
-      execFileSync('git', ['-C', cwd, 'update-index', '--add', '--cacheinfo', `100644,${hashRes},${relPath}`], {
+    } else {
+      for (const [relPath, content] of fileEntries) {
+        const hashRes = execFileSync('git', ['-C', cwd, 'hash-object', '-w', '--stdin'], {
+          input: content,
+          encoding: 'utf8',
+          env: idxEnv,
+        }).trim();
+        execFileSync('git', ['-C', cwd, 'update-index', '--add', '--cacheinfo', `100644,${hashRes},${relPath}`], {
+          env: idxEnv,
+        });
+      }
+      treeHash = execFileSync('git', ['-C', cwd, 'write-tree'], {
+        encoding: 'utf8',
         env: idxEnv,
-      });
+      }).trim();
     }
-    const treeHash = execFileSync('git', ['-C', cwd, 'write-tree'], {
-      encoding: 'utf8',
-      env: idxEnv,
-    }).trim();
     const commitHash = execFileSync('git', ['-C', cwd, 'commit-tree', treeHash, '-m', message], {
       encoding: 'utf8',
       env: idxEnv,
     }).trim();
-    execFileSync('git', ['-C', cwd, 'update-ref', `refs/heads/${branchName}`, commitHash], {
+    const zeroOid = zeroOidForRepo(cwd);
+    // Create-only update refuses to overwrite any existing or dangling ref.
+    execFileSync('git', ['-C', cwd, 'update-ref', `refs/heads/${branchName}`, commitHash, zeroOid], {
       env: idxEnv,
     });
     return commitHash;
@@ -713,36 +835,26 @@ function createOrphanBranch(cwd, branchName, files, message) {
 }
 
 function initLedgers(cwd, config) {
-  const isGit = spawnSync('git', ['-C', cwd, 'rev-parse', '--is-inside-work-tree'], { encoding: 'utf8' });
-  if (isGit.status !== 0) {
-    return { skipped: true, reason: 'Not a Git repository', created: [], existing: [], pushHint: null };
+  if (!isGitWorkTree(cwd)) {
+    return { skipped: true, reason: 'Not a Git repository', created: [], existing: [], problems: [], pushHint: null };
   }
-  const planIdsBranch = config.branches.planIds || 'plan-ids';
-  const ordersBranch = config.branches.orders || 'work-orders';
+  const check = inspectLocalLedgers(cwd, config);
+  if (check.problems.length > 0) {
+    return { skipped: false, created: [], existing: check.existing, problems: check.problems, pushHint: null };
+  }
+
   const created = [];
-  const existing = [];
-
-  if (branchExists(cwd, planIdsBranch)) {
-    existing.push(planIdsBranch);
-  } else {
-    createOrphanBranch(cwd, planIdsBranch, { next_id: '1\n' }, 'Initialize plan-ids ledger');
-    created.push(planIdsBranch);
+  if (!check.planIds.exists) {
+    createOrphanBranch(cwd, check.planIdsBranch, {}, PLAN_ID_BOOTSTRAP_SUBJECT);
+    created.push(check.planIdsBranch);
   }
-
-  if (branchExists(cwd, ordersBranch)) {
-    existing.push(ordersBranch);
-  } else {
-    createOrphanBranch(
-      cwd,
-      ordersBranch,
-      { 'orders/.gitkeep': '', 'decisions/.gitkeep': '' },
-      'Initialize work-orders ledger',
-    );
-    created.push(ordersBranch);
+  if (!check.orders.exists) {
+    createOrphanBranch(cwd, check.ordersBranch, {}, WORK_ORDERS_BOOTSTRAP_SUBJECT);
+    created.push(check.ordersBranch);
   }
 
   const pushHint = created.length > 0 ? `git push origin ${created.join(' ')}` : null;
-  return { skipped: false, created, existing, pushHint };
+  return { skipped: false, created, existing: check.existing, problems: [], pushHint };
 }
 
 /**
@@ -765,6 +877,32 @@ export function initRepo({
   }
   const normConfigPath = assertSafeRelativePath(configPath, '--config-path');
   fs.mkdirSync(rootDir, { recursive: true });
+
+  if (initLedgersFlag && isGitWorkTree(rootDir)) {
+    const targetConfigAbs = path.join(rootDir, normConfigPath);
+    const { config: preConfig } = tryLoadHostConfig(rootDir, fs.existsSync(targetConfigAbs) ? normConfigPath : null);
+    const preCheck = inspectLocalLedgers(rootDir, preConfig);
+    if (preCheck.problems.length > 0) {
+      return {
+        ok: false,
+        configPath: normConfigPath,
+        sourceRoot: preConfig.skills.sourceRoot || 'ops/agent-skills',
+        includeFactories: Boolean(withFactories),
+        sourceCommit: null,
+        pin,
+        wrote: [],
+        preserved: [],
+        problems: preCheck.problems,
+        ledgers: {
+          skipped: false,
+          created: [],
+          existing: preCheck.existing,
+          problems: preCheck.problems,
+          pushHint: null,
+        },
+      };
+    }
+  }
 
   const resolvedSource = resolveSource({ source, pin });
   const wrote = [];
@@ -872,9 +1010,10 @@ export function initRepo({
   const ledgers = initLedgersFlag
     ? initLedgers(rootDir, loadConfig({ cwd: rootDir, configPath: effectiveConfigPath, requireExists: true }))
     : null;
+  const ledgerProblems = ledgers?.problems ?? [];
 
   return {
-    ok: syncRes.ok,
+    ok: syncRes.ok && ledgerProblems.length === 0,
     configPath: effectiveConfigPath,
     sourceRoot: syncRes.sourceRoot,
     includeFactories: syncRes.includeFactories,
@@ -882,7 +1021,7 @@ export function initRepo({
     pin: syncRes.pin,
     wrote: [...wrote, ...syncRes.wrote],
     preserved: [...preserved, ...syncRes.preserved],
-    problems: syncRes.problems,
+    problems: [...syncRes.problems, ...ledgerProblems],
     ledgers,
   };
 }
@@ -1058,29 +1197,31 @@ export function doctorRepo({ cwd = process.cwd(), configPath = null } = {}) {
   }
 
   // 9. Git repository & ledger branches
-  const inGit = spawnSync('git', ['-C', rootDir, 'rev-parse', '--is-inside-work-tree'], { encoding: 'utf8' });
-  if (inGit.status !== 0) {
+  if (!isGitWorkTree(rootDir)) {
     push('git.repo', 'warn', 'Directory is not a Git repository');
   } else {
     const defaultBranch = config?.branches?.default || 'main';
-    const ordersBranch = config?.branches?.orders || 'work-orders';
-    const planIdsBranch = config?.branches?.planIds || 'plan-ids';
+    const ledgerCheck = inspectLocalLedgers(rootDir, config);
     const hasDefault = branchExists(rootDir, defaultBranch);
-    const hasOrders = branchExists(rootDir, ordersBranch);
-    const hasPlanIds = branchExists(rootDir, planIdsBranch);
+    const hasOrders = ledgerCheck.orders.exists;
+    const hasPlanIds = ledgerCheck.planIds.exists;
     const hasOriginDefault = spawnSync(
       'git',
       ['-C', rootDir, 'show-ref', '--verify', '--quiet', `refs/remotes/origin/${defaultBranch}`],
     ).status === 0;
-    const missingNotes = [];
-    if (!hasDefault) missingNotes.push(`local branch ${defaultBranch}`);
-    if (!hasOriginDefault) missingNotes.push(`remote origin/${defaultBranch}`);
-    if (!hasOrders) missingNotes.push(`ledger ${ordersBranch}`);
-    if (!hasPlanIds) missingNotes.push(`ledger ${planIdsBranch}`);
-    if (missingNotes.length === 0) {
-      push('git.repo', 'pass', `Git repository ready (${defaultBranch}, origin/${defaultBranch}, ${ordersBranch}, ${planIdsBranch})`);
+    if (ledgerCheck.problems.length > 0) {
+      push('git.repo', 'fail', `Malformed ledger ref(s) (${ledgerCheck.problems.length})`, ledgerCheck.problems);
     } else {
-      push('git.repo', 'warn', `Missing optional/uninitialized refs: ${missingNotes.join(', ')}`);
+      const missingNotes = [];
+      if (!hasDefault) missingNotes.push(`local branch ${defaultBranch}`);
+      if (!hasOriginDefault) missingNotes.push(`remote origin/${defaultBranch}`);
+      if (!hasOrders) missingNotes.push(`ledger ${ledgerCheck.ordersBranch}`);
+      if (!hasPlanIds) missingNotes.push(`ledger ${ledgerCheck.planIdsBranch}`);
+      if (missingNotes.length === 0) {
+        push('git.repo', 'pass', `Git repository ready (${defaultBranch}, origin/${defaultBranch}, ${ledgerCheck.orders.existingLabel}, ${ledgerCheck.planIds.existingLabel})`);
+      } else {
+        push('git.repo', 'warn', `Missing optional/uninitialized refs: ${missingNotes.join(', ')}`);
+      }
     }
   }
 
@@ -1186,6 +1327,9 @@ export function runCli(argv, io = { out: (s) => console.log(s), err: (s) => cons
     });
     if (opts.json) {
       io.out(JSON.stringify(res, null, 2));
+    } else if (!res.ok && res.wrote.length === 0) {
+      io.err(`Initialization rejected (${res.problems.length} problem(s)); no files or ledger refs were modified.`);
+      for (const p of res.problems) io.err(`ERROR: ${p}`);
     } else {
       io.out(`Initialized ai-workflow (config: ${res.configPath}, sourceRoot: ${res.sourceRoot}, factories: ${res.includeFactories ? 'on' : 'off'})`);
       io.out(`Wrote ${res.wrote.length} file(s); preserved ${res.preserved.length} existing file(s).`);
