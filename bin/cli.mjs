@@ -3,7 +3,8 @@
 // Commands:
 //   ai-workflow init   [options]   Scaffold config, templates, vendored files, and optional ledgers
 //   ai-workflow sync   [options]   Vendor or verify ordinary-file scripts, skills, and lockfile
-//   ai-workflow doctor [options]   Read-only health check on a host repository
+//   ai-workflow doctor       [options]   Read-only health check on a host repository
+//   ai-workflow modules list [options]   Read-only module manifest & compatibility check
 //
 // Security invariant: vendored files are always ordinary files (never symlinks or git submodules)
 // so trusted `git show origin/<default>:<path>` extraction always succeeds.
@@ -23,6 +24,7 @@ import {
   validateConfigObject,
 } from '../core/config-loader.mjs';
 import { pointerContent, readFrontmatter, syncAgentSkills } from '../core/sync-agent-skills.mjs';
+import { listModules } from '../packages/registry/index.mjs';
 
 const PACKAGE_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
 const LOCKFILE_RELPATH = '.collab/ai-workflow.lock.json';
@@ -2326,6 +2328,31 @@ export function doctorRepo({ cwd = process.cwd(), configPath = null } = {}) {
     }
   }
 
+  // 10. Module manifest and version compatibility (read-only)
+  const modRes = listModules({ cwd: rootDir, verifyFiles: true });
+  if (!modRes.ok) {
+    push(
+      'modules.compat',
+      'fail',
+      `Module compatibility check failed (${modRes.problems.length})`,
+      modRes.problems.map((p) => `${p.code}: ${p.message}`),
+    );
+  } else if (modRes.legacy) {
+    push(
+      'modules.compat',
+      'pass',
+      `Legacy v0.1 host install readable (lockfile schemaVersion ${modRes.legacyInfo.schemaVersion}, packageVersion ${modRes.legacyInfo.packageVersion}, ${modRes.legacyInfo.managedFileCount} managed file(s))`,
+    );
+  } else if (!modRes.present) {
+    push('modules.compat', 'warn', 'No module manifest or v0.1 lockfile found');
+  } else {
+    push(
+      'modules.compat',
+      'pass',
+      `All ${modRes.modules.length} module(s) compatible and verified (${modRes.layout} layout, contract v${modRes.manifest.contractVersion})`,
+    );
+  }
+
   const fails = checks.filter((c) => c.status === 'fail').length;
   const warns = checks.filter((c) => c.status === 'warn').length;
   return { ok: fails === 0, fails, warns, checks };
@@ -2335,9 +2362,10 @@ function formatHelp() {
   return `ai-workflow — cross-model Git-native AI collaboration CLI
 
 Usage:
-  ai-workflow init   [options]
-  ai-workflow sync   [options]
-  ai-workflow doctor [options]
+  ai-workflow init         [options]
+  ai-workflow sync         [options]
+  ai-workflow doctor       [options]
+  ai-workflow modules list [options]
   ai-workflow --help | --version
 
 init options:
@@ -2367,6 +2395,12 @@ doctor options:
   --cwd <dir>            Target repository directory (default: cwd)
   --config <path>        Explicit config file path
   --json                 Emit JSON output
+
+modules list options:
+  --cwd <dir>            Target repository directory (default: cwd)
+  --layout <name>        local | vendored (default: auto-detect with legacy v0.1 fallback)
+  --manifest <path>      Explicit repository-relative manifest path
+  --json                 Emit JSON output
 `;
 }
 
@@ -2379,8 +2413,31 @@ export function parseArgs(argv) {
     return { command: 'version', opts: {} };
   }
   const command = args.shift();
-  if (!['init', 'sync', 'doctor'].includes(command)) {
-    throw new Error(`Unknown command: ${command}. Expected init, sync, or doctor.`);
+  if (!['init', 'sync', 'doctor', 'modules'].includes(command)) {
+    throw new Error(`Unknown command: ${command}. Expected init, sync, doctor, or modules.`);
+  }
+  if (command === 'modules') {
+    const subcommand = args.shift();
+    if (!subcommand) {
+      throw new Error('Missing modules subcommand. Expected list.');
+    }
+    if (subcommand === '--help' || subcommand === '-h') {
+      return { command: 'help', opts: {} };
+    }
+    if (subcommand !== 'list') {
+      throw new Error(`Unknown modules subcommand: ${subcommand}. Expected list.`);
+    }
+    const opts = { subcommand: 'list', cwd: process.cwd(), json: false };
+    for (let i = 0; i < args.length; i += 1) {
+      const arg = args[i];
+      if (arg === '--help' || arg === '-h') return { command: 'help', opts: {} };
+      if (arg === '--json') opts.json = true;
+      else if (arg === '--cwd' && args[i + 1]) { opts.cwd = args[i + 1]; i += 1; }
+      else if (arg === '--layout' && args[i + 1]) { opts.layout = args[i + 1]; i += 1; }
+      else if (arg === '--manifest' && args[i + 1]) { opts.manifestPath = args[i + 1]; i += 1; }
+      else throw new Error(`Unknown or incomplete option: ${arg}`);
+    }
+    return { command, opts };
   }
   const opts = { cwd: process.cwd(), json: false };
   for (let i = 0; i < args.length; i += 1) {
@@ -2499,6 +2556,38 @@ export function runCli(argv, io = { out: (s) => console.log(s), err: (s) => cons
         }
       }
       io.out(res.ok ? `DOCTOR_OK (${res.warns} warning(s))` : `DOCTOR_FAIL (${res.fails} failure(s), ${res.warns} warning(s))`);
+    }
+    return res.ok ? 0 : 1;
+  }
+  if (command === 'modules' && opts.subcommand === 'list') {
+    const res = listModules({
+      cwd: opts.cwd,
+      layout: opts.layout ?? null,
+      manifestPath: opts.manifestPath ?? null,
+      verifyFiles: true,
+    });
+    if (opts.json) {
+      io.out(JSON.stringify(res, null, 2));
+    } else if (!res.ok) {
+      io.err(`MODULES_FAIL (${res.problems.length} problem(s))`);
+      for (const p of res.problems) io.err(`ERROR: ${p.code}: ${p.message}`);
+    } else if (!res.present) {
+      io.out('MODULES_NONE (no module manifest or v0.1 lockfile found)');
+    } else if (res.legacy) {
+      io.out(`Layout: ${res.layout} (${res.manifestPath})`);
+      io.out(`- legacy-v0.1-host@${res.legacyInfo.packageVersion} schemaVersion=${res.legacyInfo.schemaVersion} files=${res.legacyInfo.managedFileCount} verified=yes`);
+      io.out('MODULES_OK (legacy-v0.1, read-only)');
+    } else {
+      io.out(`Layout: ${res.layout} (${res.manifestPath})`);
+      io.out(`Distribution: ${res.manifest.distribution}@${res.manifest.distributionVersion} contract=${res.manifest.contractVersion}`);
+      io.out(`Load order: ${res.loadOrder.join(' -> ')}`);
+      for (const mod of res.modules) {
+        const deps = mod.dependencies.length > 0
+          ? mod.dependencies.map((d) => `${d.name}(contract:${d.contractMajor},>=${d.minVersion})`).join(', ')
+          : 'none';
+        io.out(`- ${mod.name}@${mod.version} contract=${mod.contractVersion} files=${mod.fileCount} verified=${mod.verified ? 'yes' : 'no'} deps=[${deps}]`);
+      }
+      io.out(`MODULES_OK (${res.modules.length} module(s), ${res.layout} layout)`);
     }
     return res.ok ? 0 : 1;
   }
