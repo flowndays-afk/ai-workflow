@@ -52,6 +52,26 @@ node "$SH_TMP/self-host.mjs" run --cwd "$PWD" --pin "$SELF_HOST_PIN" --base orig
 node "$SH_TMP/self-host.mjs" gate --cwd "$PWD" --pin "$SELF_HOST_PIN" --base origin/main --candidate origin/<branch>
 ```
 
+Manual two-client lifecycle commands (run against an isolated fixture or real order branches after pinning `$SH_TMP/self-host.mjs`):
+
+```sh
+# Planner / Builder client: reserve ID, post order, claim, and start
+HS_AGENT=antigravity HS_ROLE=builder node "$SH_TMP/self-host.mjs" run --cwd "$PWD" --pin "$SELF_HOST_PIN" --base origin/main -- claim-id "<title>"
+HS_AGENT=antigravity HS_ROLE=builder node "$SH_TMP/self-host.mjs" run --cwd "$PWD" --pin "$SELF_HOST_PIN" --base origin/main -- order-post <order-file.md>
+HS_AGENT=antigravity HS_ROLE=builder node "$SH_TMP/self-host.mjs" run --cwd "$PWD" --pin "$SELF_HOST_PIN" --base origin/main -- order-take builder antigravity <id>
+export HS_CLAIM=<returned-builder-claim-oid>
+HS_AGENT=antigravity HS_ROLE=builder HS_CLAIM="$HS_CLAIM" node "$SH_TMP/self-host.mjs" run --cwd "$PWD" --pin "$SELF_HOST_PIN" --base origin/main -- order-start builder <id> "$HS_CLAIM"
+
+# Builder client: publish READY:1 (and READY:2 after FIX:1)
+HS_AGENT=antigravity HS_ROLE=builder HS_CLAIM="$HS_CLAIM" node "$SH_TMP/self-host.mjs" run --cwd "$PWD" --pin "$SELF_HOST_PIN" --base origin/main -- push-ready <branch> <round> "<summary>" <notes-file>
+
+# Independent Reviewer client: claim, start, and publish FIX:1 / PASS (detached at exact branch tip)
+HS_AGENT=claude HS_ROLE=reviewer node "$SH_TMP/self-host.mjs" run --cwd "$PWD" --pin "$SELF_HOST_PIN" --base origin/main -- order-take reviewer claude <id>
+export HS_CLAIM=<returned-reviewer-claim-oid>
+HS_AGENT=claude HS_ROLE=reviewer HS_CLAIM="$HS_CLAIM" node "$SH_TMP/self-host.mjs" run --cwd "$PWD" --pin "$SELF_HOST_PIN" --base origin/main -- order-start reviewer <id> "$HS_CLAIM"
+HS_AGENT=claude HS_ROLE=reviewer HS_CLAIM="$HS_CLAIM" node "$SH_TMP/self-host.mjs" run --cwd "$PWD" --pin "$SELF_HOST_PIN" --base origin/main -- push-review <branch> <review-msg-file>
+```
+
 For manual completion in a real PR after owner approval and merge:
 
 ```sh
@@ -72,7 +92,7 @@ HS_AGENT=antigravity HS_ROLE=builder \
 
 ### Findings & Remaining Gaps Recorded During Drill
 
-- **Leftover generic `tmp.*` files in `TMPDIR`**: Two `tmp.<XXXXXX>` entries remained in the fixture `TMPDIR` after the full drill sequence (both `sha1` and `sha256`). All launcher/gate/loader/local-CI directories (`ai-workflow-self-host-*`, `ai-workflow-gate-env-*`, `hs-loader.*`, `local-ci-*`, `verify-local-ci.*`) were removed. Fixing any stray `mktemp` cleanup in `core/handshake.sh` is outside Order #6's `WRITE_SCOPE` and should be handled in a separate scoped PR if desired.
+- **Private log directories (`tmp.*`) in `TMPDIR`**: Two `tmp.<XXXXXX>` directories holding `local_gate.log` remained in the fixture `TMPDIR` after the full drill sequence (both `sha1` and `sha256`). They are created by `core/verify-local-ci.sh` as its private log directory (one per `verify-local-merge` run) rather than stray files from `core/handshake.sh`. All launcher/gate/loader/local-CI directories (`ai-workflow-self-host-*`, `ai-workflow-gate-env-*`, `hs-loader.*`, `local-ci-*`, `verify-local-ci.*`) were removed.
 - **Not verified in disposable fixtures**:
   - Live GitHub `merge-pr` PR checks past `HUMAN_APPROVAL` guards (rehearsed with `HS_SKIP_GH_VERIFY=1` on local bare origins).
   - macOS/BSD/busybox shells, `zsh`, and Node versions other than 22.

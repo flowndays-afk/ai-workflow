@@ -26,10 +26,39 @@ export function makeTempDir(prefix) {
   return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
 }
 
+export function cleanDrillEnv(overrides = {}) {
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (
+      key.startsWith('HS_')
+      || key.startsWith('GH_')
+      || key.startsWith('GITHUB_')
+      || key === 'SSH_AUTH_SOCK'
+      || key === 'SELF_HOST_PIN'
+      || key === 'GIT_DIR'
+      || key === 'GIT_WORK_TREE'
+      || key === 'GIT_INDEX_FILE'
+      || key === 'GIT_COMMON_DIR'
+      || key === 'GIT_OBJECT_DIRECTORY'
+      || key === 'GIT_ALTERNATE_OBJECT_DIRECTORIES'
+      || key === 'GIT_PREFIX'
+    ) {
+      delete env[key];
+    }
+  }
+  return {
+    ...env,
+    GIT_TERMINAL_PROMPT: '0',
+    HS_SKIP_GH_VERIFY: '1',
+    HS_DEFAULT_BRANCH: 'main',
+    ...overrides,
+  };
+}
+
 export function git(cwd, args, env = undefined) {
   return execFileSync('git', ['-C', cwd, ...args], {
     encoding: 'utf8',
-    env: env ? { ...process.env, ...env } : process.env,
+    env: env ? cleanDrillEnv(env) : cleanDrillEnv(),
     stdio: ['ignore', 'pipe', 'pipe'],
   }).trim();
 }
@@ -42,36 +71,12 @@ export function assertCleanWorktree(repoDir, label = repoDir) {
 export function extractPinnedLauncher(repoDir, pinOid, dstDir) {
   fs.mkdirSync(dstDir, { recursive: true, mode: 0o700 });
   const launcherPath = path.join(dstDir, 'self-host.mjs');
-  const bytes = execFileSync('git', ['-C', repoDir, 'show', `${pinOid}:scripts/self-host.mjs`]);
+  const bytes = execFileSync('git', ['-C', repoDir, 'show', `${pinOid}:scripts/self-host.mjs`], {
+    env: cleanDrillEnv(),
+  });
   assert.ok(bytes.length > 0, `Extracted launcher from ${pinOid} is empty`);
   fs.writeFileSync(launcherPath, bytes, { mode: 0o644 });
   return fs.realpathSync(launcherPath);
-}
-
-/**
- * Strip ambient governance/auth variables so fixtures never accidentally read
- * caller tokens, claims, or config overrides.
- */
-export function cleanDrillEnv(overrides = {}) {
-  const env = { ...process.env };
-  for (const key of Object.keys(env)) {
-    if (
-      key.startsWith('HS_')
-      || key.startsWith('GH_')
-      || key.startsWith('GITHUB_')
-      || key === 'SSH_AUTH_SOCK'
-      || key === 'SELF_HOST_PIN'
-    ) {
-      delete env[key];
-    }
-  }
-  return {
-    ...env,
-    GIT_TERMINAL_PROMPT: '0',
-    HS_SKIP_GH_VERIFY: '1',
-    HS_DEFAULT_BRANCH: 'main',
-    ...overrides,
-  };
 }
 
 export function runPinned(launcherPath, args, { cwd, env = {} }) {
@@ -170,12 +175,13 @@ export function createSelfHostDrillFixture(tmpBase, {
   const fixtureTmp = path.join(tmpBase, `tmp-${objectFormat}`);
   fs.mkdirSync(fixtureTmp, { recursive: true, mode: 0o700 });
 
-  execFileSync('git', ['init', '--bare', '-b', 'main', `--object-format=${objectFormat}`, bareDir], { stdio: 'ignore' });
+  const gitEnv = cleanDrillEnv();
+  execFileSync('git', ['init', '--bare', '-b', 'main', `--object-format=${objectFormat}`, bareDir], { stdio: 'ignore', env: gitEnv });
   fs.cpSync(REPO_ROOT, seedDir, {
     recursive: true,
     filter: (p) => path.basename(p) !== '.git',
   });
-  execFileSync('git', ['init', '-b', 'main', `--object-format=${objectFormat}`, seedDir], { stdio: 'ignore' });
+  execFileSync('git', ['init', '-b', 'main', `--object-format=${objectFormat}`, seedDir], { stdio: 'ignore', env: gitEnv });
   git(seedDir, ['config', 'user.name', 'Fixture Seed']);
   git(seedDir, ['config', 'user.email', 'seed@example.test']);
 
@@ -190,13 +196,13 @@ export function createSelfHostDrillFixture(tmpBase, {
   const pinCommit = git(seedDir, ['rev-parse', 'HEAD']);
 
   // Fresh empty ledgers so tests never touch live work-orders or plan-ids.
-  const emptyTree = execFileSync('git', ['-C', seedDir, 'mktree'], { input: '', encoding: 'utf8' }).trim();
-  const planCommit = execFileSync('git', ['-C', seedDir, 'commit-tree', emptyTree, '-m', 'plan-id 0: drill bootstrap'], { encoding: 'utf8' }).trim();
-  const orderCommit = execFileSync('git', ['-C', seedDir, 'commit-tree', emptyTree, '-m', '[ORDER:INIT] drill bootstrap'], { encoding: 'utf8' }).trim();
+  const emptyTree = execFileSync('git', ['-C', seedDir, 'mktree'], { input: '', encoding: 'utf8', env: gitEnv }).trim();
+  const planCommit = execFileSync('git', ['-C', seedDir, 'commit-tree', emptyTree, '-m', 'plan-id 0: drill bootstrap'], { encoding: 'utf8', env: gitEnv }).trim();
+  const orderCommit = execFileSync('git', ['-C', seedDir, 'commit-tree', emptyTree, '-m', '[ORDER:INIT] drill bootstrap'], { encoding: 'utf8', env: gitEnv }).trim();
   git(seedDir, ['update-ref', 'refs/heads/plan-ids', planCommit]);
   git(seedDir, ['update-ref', 'refs/heads/work-orders', orderCommit]);
   git(seedDir, ['remote', 'add', 'origin', bareDir]);
-  execFileSync('git', ['-C', seedDir, 'push', '-u', 'origin', 'main', 'plan-ids', 'work-orders'], { stdio: 'ignore' });
+  execFileSync('git', ['-C', seedDir, 'push', '-u', 'origin', 'main', 'plan-ids', 'work-orders'], { stdio: 'ignore', env: gitEnv });
 
   const builderClone = path.join(tmpBase, `builder-${objectFormat}`);
   const reviewerClone = path.join(tmpBase, `reviewer-${objectFormat}`);
@@ -206,7 +212,7 @@ export function createSelfHostDrillFixture(tmpBase, {
     [reviewerClone, 'Reviewer Client', 'reviewer@example.test'],
     [ownerClone, 'Owner Client', 'owner@example.test'],
   ]) {
-    execFileSync('git', ['clone', '--quiet', bareDir, dir]);
+    execFileSync('git', ['clone', '--quiet', bareDir, dir], { env: gitEnv });
     git(dir, ['config', 'user.name', name]);
     git(dir, ['config', 'user.email', email]);
     git(dir, ['fetch', '-q', 'origin', '+refs/heads/plan-ids:refs/remotes/origin/plan-ids', '+refs/heads/work-orders:refs/remotes/origin/work-orders']);

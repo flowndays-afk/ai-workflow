@@ -124,6 +124,7 @@ for (const objectFormat of ['sha1', 'sha256']) {
       { cwd: reviewerClone, env: { ...commonEnv, HS_AGENT: 'claude', HS_ROLE: 'reviewer', HS_CLAIM: builderClaim } },
     );
     assert.notEqual(wrongRoleClaim.status, 0, 'reviewer starting with builder claim must fail');
+    assert.match(`${wrongRoleClaim.stdout}\n${wrongRoleClaim.stderr}`, /stale claim/i);
 
     const startReviewer = runPinned(
       trustedLauncher,
@@ -138,6 +139,13 @@ for (const objectFormat of ['sha1', 'sha256']) {
     fs.writeFileSync(path.join(builderClone, 'docs', 'drill-note.md'), '# Drill Note\n\ndraft v1\n', 'utf8');
     const ready1Notes = path.join(tmpBase, `ready1-${objectFormat}.txt`);
     fs.writeFileSync(ready1Notes, `Base: ${pinCommit}\nInitial drill draft.\n`, 'utf8');
+    const staleReadyRes = runPinned(
+      trustedLauncher,
+      ['run', '--cwd', builderClone, '--pin', pinCommit, '--base', 'origin/main', '--', 'push-ready', branch, '1', 'Stale claim attempt', ready1Notes],
+      { cwd: builderClone, env: { ...commonEnv, HS_AGENT: 'antigravity', HS_ROLE: 'builder', HS_CLAIM: staleClaim } },
+    );
+    assert.notEqual(staleReadyRes.status, 0, 'push-ready with stale claim must be rejected');
+
     const pushReady1 = runPinned(
       trustedLauncher,
       ['run', '--cwd', builderClone, '--pin', pinCommit, '--base', 'origin/main', '--', 'push-ready', branch, '1', 'Add initial drill note', ready1Notes],
@@ -156,6 +164,13 @@ for (const objectFormat of ['sha1', 'sha256']) {
       baseSha: pinCommit,
       body: '[1-F1] Replace draft v1 with final v2.',
     });
+    const stalePushRevRes = runPinned(
+      trustedLauncher,
+      ['run', '--cwd', reviewerClone, '--pin', pinCommit, '--base', 'origin/main', '--', 'push-review', branch, fix1Msg],
+      { cwd: reviewerClone, env: { ...commonEnv, HS_AGENT: 'claude', HS_ROLE: 'reviewer', HS_CLAIM: staleClaim } },
+    );
+    assert.notEqual(stalePushRevRes.status, 0, 'push-review with stale claim must be rejected');
+
     const pushFix1 = runPinned(
       trustedLauncher,
       ['run', '--cwd', reviewerClone, '--pin', pinCommit, '--base', 'origin/main', '--', 'push-review', branch, fix1Msg],
@@ -214,6 +229,7 @@ for (const objectFormat of ['sha1', 'sha256']) {
     );
     assert.equal(pushPass.status, 0, pushPass.stderr || pushPass.stdout);
     const passSha = git(reviewerClone, ['rev-parse', 'HEAD']);
+    assert.equal(git(reviewerClone, ['rev-parse', `${passSha}^`]), ready2Sha, 'Round 2 PASS commit parent must be READY:2');
     const passBody = git(reviewerClone, ['log', '-1', '--format=%B', passSha]);
     assert.match(passBody, new RegExp(`^READY: ${ready2Sha}$`, 'm'), 'Round 2 PASS must tie to the new READY:2 commit');
     assert.match(passBody, /^MERGE: HOLD$/m);
@@ -239,7 +255,7 @@ for (const objectFormat of ['sha1', 'sha256']) {
     assert.match(gatePass.stdout, new RegExp(`TRUST_BOUNDARY:.*candidate=${passSha}.*verdict=tests-only status=0`));
     assertCleanWorktree(reviewerClone, 'after pinned gate PASS');
 
-    // 7b. Negative: PASS alone cannot merge a held HUMAN_APPROVAL PR via merge-pr.
+    // 7b. Negative: PASS alone cannot merge a held HUMAN_APPROVAL PR via merge-pr ([6-F1]).
     git(builderClone, ['fetch', '-q', 'origin', `+refs/heads/${branch}:refs/remotes/origin/${branch}`]);
     git(builderClone, ['merge', '--ff-only', `origin/${branch}`]);
     const heldMerge = runPinned(
@@ -248,10 +264,10 @@ for (const objectFormat of ['sha1', 'sha256']) {
       { cwd: builderClone, env: { ...commonEnv, HS_AGENT: 'antigravity', HS_ROLE: 'builder', HS_CLAIM: builderClaim } },
     );
     assert.notEqual(heldMerge.status, 0, 'PASS alone must not merge a held HUMAN_APPROVAL PR');
-    assert.match(`${heldMerge.stdout}\n${heldMerge.stderr}`, /MERGE_BLOCKED/);
+    assert.match(`${heldMerge.stdout}\n${heldMerge.stderr}`, /MERGE_BLOCKED: owner approval and manual merge required/);
     assert.equal(git(bareDir, ['rev-parse', 'refs/heads/main']), pinCommit, 'bare origin main must remain unchanged');
 
-    // 7c. Negative: Failed CI trial merge exits nonzero and leaves caller worktree clean.
+    // 7c. Negative: Failed CI trial merge and failing pinned gate exit nonzero and leave caller worktree clean.
     const failBranch = 'feat/plan-1-fail-ci';
     git(builderClone, ['checkout', '-q', '-b', failBranch, 'origin/main']);
     fs.writeFileSync(path.join(builderClone, 'FAIL_GATE'), 'trigger failure\n', 'utf8');
@@ -268,6 +284,16 @@ for (const objectFormat of ['sha1', 'sha256']) {
     assert.match(`${vlmFail.stdout}\n${vlmFail.stderr}`, /MERGE_BLOCKED_CI|FIXTURE_GATE_FAIL/);
     assertCleanWorktree(reviewerClone, 'after failed trial merge');
     assert.equal(git(bareDir, ['rev-parse', 'refs/heads/main']), pinCommit);
+
+    const gateFail = runPinned(
+      trustedLauncher,
+      ['gate', '--cwd', reviewerClone, '--pin', pinCommit, '--base', 'origin/main', '--candidate', `origin/${failBranch}`],
+      { cwd: reviewerClone, env: commonEnv },
+    );
+    assert.notEqual(gateFail.status, 0, 'failing gate must fail scripts/self-host.mjs gate');
+    assert.match(`${gateFail.stdout}\n${gateFail.stderr}`, /FIXTURE_GATE_FAIL/);
+    assert.match(gateFail.stdout, /TRUST_BOUNDARY:.*verdict=tests-only status=4/);
+    assertCleanWorktree(reviewerClone, 'after failing pinned gate');
 
     // 7d. Negative: Stale approval after a changed HEAD is rejected.
     git(builderClone, ['checkout', '-q', branch]);
