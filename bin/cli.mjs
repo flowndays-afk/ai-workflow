@@ -221,17 +221,36 @@ function validatePinRef(pin) {
   return pin;
 }
 
+function resolveOwnGitTopLevel(dir) {
+  const res = spawnSync('git', ['-C', dir, 'rev-parse', '--show-toplevel'], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  if (res.status !== 0) return null;
+  const top = (res.stdout || '').trim();
+  if (!top) return null;
+  try {
+    return fs.realpathSync(top) === fs.realpathSync(dir) ? top : null;
+  } catch {
+    return path.resolve(top) === path.resolve(dir) ? top : null;
+  }
+}
+
 function resolveSource({ source = null, pin = null } = {}) {
   const rawSource = path.resolve(source ?? PACKAGE_ROOT);
   if (!fs.existsSync(rawSource)) {
     throw new Error(`Source directory does not exist: ${rawSource}`);
   }
+  const ownGitTop = resolveOwnGitTopLevel(rawSource);
 
   if (pin !== null) {
     const validPin = validatePinRef(pin);
+    if (!ownGitTop) {
+      throw new Error(`Unable to resolve --pin "${validPin}" in ${rawSource}: directory is not a Git repository root`);
+    }
     let sourceCommit;
     try {
-      sourceCommit = execFileSync('git', ['-C', rawSource, 'rev-parse', '--verify', `${validPin}^{commit}`], {
+      sourceCommit = execFileSync('git', ['-C', ownGitTop, 'rev-parse', '--verify', `${validPin}^{commit}`], {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
       }).trim();
@@ -241,7 +260,7 @@ function resolveSource({ source = null, pin = null } = {}) {
 
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-workflow-pin-'));
     try {
-      const archive = spawnSync('git', ['-C', rawSource, 'archive', '--format=tar', sourceCommit], {
+      const archive = spawnSync('git', ['-C', ownGitTop, 'archive', '--format=tar', sourceCommit], {
         maxBuffer: 128 * 1024 * 1024,
       });
       if (archive.status !== 0) {
@@ -271,13 +290,15 @@ function resolveSource({ source = null, pin = null } = {}) {
   }
 
   let sourceCommit = null;
-  try {
-    sourceCommit = execFileSync('git', ['-C', rawSource, 'rev-parse', '--verify', 'HEAD'], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim() || null;
-  } catch {
-    sourceCommit = null;
+  if (ownGitTop) {
+    try {
+      sourceCommit = execFileSync('git', ['-C', ownGitTop, 'rev-parse', '--verify', 'HEAD'], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim() || null;
+    } catch {
+      sourceCommit = null;
+    }
   }
   return {
     sourceDir: rawSource,
@@ -347,6 +368,43 @@ function getMandatoryManagedPaths({ sourceRoot, includeFactories }) {
   return Array.from(new Set(paths)).sort();
 }
 
+function detectHostFactoryState(rootDir, sourceRoot) {
+  let hasRegistryFactories = false;
+  const regRel = `${sourceRoot}/registry.json`;
+  const regStat = lstatNoSymlinkAncestors(rootDir, regRel);
+  if (regStat.state === 'exists' && regStat.lst.isFile()) {
+    try {
+      const reg = JSON.parse(fs.readFileSync(regStat.abs, 'utf8'));
+      const factorySkills = Array.isArray(reg?.skills)
+        ? reg.skills.filter(
+          (s) => s && (s.group === 'factories' || (typeof s.source === 'string' && s.source.startsWith(`${sourceRoot}/factories/`))),
+        )
+        : [];
+      const skeletonFactories = Array.isArray(reg?.skeletonRules?.factories)
+        ? reg.skeletonRules.factories
+        : [];
+      hasRegistryFactories = factorySkills.length > 0 || skeletonFactories.length > 0;
+    } catch {
+      // Malformed registry is reported by skills.sync.
+    }
+  }
+
+  let hasFactoriesDir = false;
+  const factoriesDirRel = `${sourceRoot}/factories`;
+  const dirStat = lstatNoSymlinkAncestors(rootDir, factoriesDirRel);
+  if (dirStat.state === 'symlink') {
+    hasFactoriesDir = true;
+  } else if (dirStat.state === 'exists' && dirStat.lst.isDirectory()) {
+    try {
+      hasFactoriesDir = fs.readdirSync(dirStat.abs).length > 0;
+    } catch {
+      hasFactoriesDir = true;
+    }
+  }
+
+  return { hasRegistryFactories, hasFactoriesDir, present: hasRegistryFactories || hasFactoriesDir };
+}
+
 function validateLockfileIntegrity({
   rootDir,
   lock,
@@ -356,6 +414,7 @@ function validateLockfileIntegrity({
   expectedSourceCommit = null,
   expectedPin = null,
   hasExplicitPin = false,
+  pinResolveError = null,
   expectedSourceRoot = null,
   requestedWithFactories = undefined,
   enforceExpectedSet = false,
@@ -421,29 +480,35 @@ function validateLockfileIntegrity({
     }
   }
 
+  let hasVersionMismatch = false;
+  let hasSourceCommitMismatch = false;
   if (enforceExpectedSet) {
     if (expectedPackageVersion !== null && validPackageVersion && lock.packageVersion !== expectedPackageVersion) {
+      hasVersionMismatch = true;
       versionMismatches.push(
         `Version mismatch: lockfile packageVersion "${lock.packageVersion}" does not match selected source "${expectedPackageVersion}"`,
       );
     }
-    if (validSourceCommit && lock.sourceCommit !== expectedSourceCommit) {
-      versionMismatches.push(
-        `Source commit mismatch: lockfile sourceCommit "${String(lock.sourceCommit)}" does not match selected source "${String(expectedSourceCommit)}"`,
-      );
-    }
-    if (validPin) {
-      if (hasExplicitPin && lock.pin !== expectedPin) {
+    if (validSourceCommit) {
+      const bothCommitsKnown = lock.sourceCommit !== null && expectedSourceCommit !== null;
+      const pinnedMissingCommit = validPin && lock.pin !== null && expectedSourceCommit !== null && lock.sourceCommit === null;
+      const shouldCompareCommit = bothCommitsKnown || pinnedMissingCommit || hasExplicitPin;
+      if (shouldCompareCommit && lock.sourceCommit !== expectedSourceCommit) {
+        hasSourceCommitMismatch = true;
         versionMismatches.push(
-          `Pin mismatch: lockfile pin "${String(lock.pin)}" does not match requested --pin "${String(expectedPin)}"`,
-        );
-      } else if (!hasExplicitPin && lock.pin !== null) {
-        versionMismatches.push(
-          `Pin mismatch: lockfile is pinned to "${lock.pin}" while current check is unpinned`,
+          `Source commit mismatch: lockfile sourceCommit "${String(lock.sourceCommit)}" does not match selected source "${String(expectedSourceCommit)}"`,
         );
       }
     }
+    if (pinResolveError) {
+      versionMismatches.push(`Pin mismatch: ${pinResolveError}`);
+    } else if (validPin && hasExplicitPin && lock.pin !== expectedPin) {
+      versionMismatches.push(
+        `Pin mismatch: lockfile pin "${String(lock.pin)}" does not match requested --pin "${String(expectedPin)}"`,
+      );
+    }
   }
+  const hasContentVersionDiff = hasVersionMismatch || hasSourceCommitMismatch || Boolean(pinResolveError);
 
   const hasSourceRootMismatch = expectedSourceRoot !== null && validSourceRoot && lock.sourceRoot !== expectedSourceRoot;
   if (hasSourceRootMismatch) {
@@ -459,6 +524,23 @@ function validateLockfileIntegrity({
       `Factory selection mismatch: lockfile includeFactories=${lock.includeFactories} does not match requested includeFactories=${requestedWithFactories}`,
     );
   }
+
+  if (validIncludeFactories && validSourceRoot) {
+    const factoryState = detectHostFactoryState(rootDir, lock.sourceRoot);
+    if (!lock.includeFactories && factoryState.present) {
+      const reasons = [];
+      if (factoryState.hasRegistryFactories) reasons.push('registry entries');
+      if (factoryState.hasFactoriesDir) reasons.push(`${lock.sourceRoot}/factories`);
+      integrityProblems.push(
+        `Factory inventory mismatch: lockfile has includeFactories=false but host still contains factory skills (${reasons.join(', ')})`,
+      );
+    } else if (lock.includeFactories && !factoryState.present) {
+      integrityProblems.push(
+        `Factory inventory mismatch: lockfile has includeFactories=true but host has no registered factory skills or ${lock.sourceRoot}/factories directory`,
+      );
+    }
+  }
+
   const hasConfigMismatch = hasSourceRootMismatch || hasFactoryMismatch;
 
   const userOwnedSet = new Set(lockedUserOwnedSet);
@@ -466,7 +548,7 @@ function validateLockfileIntegrity({
     for (const rel of expectedUserOwned) {
       if (isNormalizedSafeRelativePath(rel)) userOwnedSet.add(rel);
     }
-    if (validUserOwned && versionMismatches.length === 0 && !hasSourceRootMismatch) {
+    if (validUserOwned && !hasContentVersionDiff && !hasSourceRootMismatch) {
       const expectedUserOwnedSet = new Set(expectedUserOwned);
       for (const rel of expectedUserOwnedSet) {
         if (!lockedUserOwnedSet.has(rel)) {
@@ -574,7 +656,7 @@ function validateLockfileIntegrity({
 
       if (enforceExpectedSet && Array.isArray(expectedEntries)) {
         const expectedMap = new Map(expectedEntries.map((e) => [e.destRel, e]));
-        if (versionMismatches.length === 0 && !hasConfigMismatch) {
+        if (!hasContentVersionDiff && !hasConfigMismatch) {
           for (const entry of expectedEntries) {
             const rec = lockedMap.get(entry.destRel);
             if (!rec) {
@@ -595,7 +677,7 @@ function validateLockfileIntegrity({
               integrityProblems.push(`Unexpected managed file entry in lockfile: ${relPath}`);
             }
           }
-        } else if (versionMismatches.length > 0 && !hasConfigMismatch) {
+        } else if (hasContentVersionDiff && !hasConfigMismatch) {
           let added = 0;
           let removed = 0;
           let changed = 0;
@@ -613,10 +695,12 @@ function validateLockfileIntegrity({
           for (const relPath of lockedMap.keys()) {
             if (!expectedMap.has(relPath)) removed += 1;
           }
-          versionMismatches.push(
-            `Selected source differs from lockfile (${added} added, ${removed} removed, ${changed} changed managed file(s)); re-run \`ai-workflow sync\` to update`,
-          );
-        } else if (versionMismatches.length === 0 && hasConfigMismatch) {
+          if (added > 0 || removed > 0 || changed > 0) {
+            versionMismatches.push(
+              `Selected source differs from lockfile (${added} added, ${removed} removed, ${changed} changed managed file(s)); re-run \`ai-workflow sync\` to update`,
+            );
+          }
+        } else if (!hasContentVersionDiff && hasConfigMismatch) {
           for (const entry of expectedEntries) {
             if (!lockedMap.has(entry.destRel) && !reportedMissing.has(entry.destRel)) {
               integrityProblems.push(`Missing expected managed file entry in lockfile: ${entry.destRel}`);
@@ -849,13 +933,27 @@ export function syncRepo({
     throw new Error(`Target directory does not exist: ${rootDir}`);
   }
 
-  const resolvedSource = resolveSource({ source, pin });
+  const lockState = readLockfileState(rootDir);
+  const existingLock = lockState.state === 'ok' ? lockState.lock : null;
+
+  let resolvedSource;
+  let pinResolveError = null;
+  if (check && pin === null && existingLock && typeof existingLock.pin === 'string' && existingLock.pin.trim()
+    && !existingLock.pin.startsWith('-') && !/[\s\0]/.test(existingLock.pin)) {
+    try {
+      resolvedSource = resolveSource({ source, pin: existingLock.pin });
+    } catch (err) {
+      pinResolveError = err instanceof Error ? err.message : String(err);
+      resolvedSource = resolveSource({ source, pin: null });
+    }
+  } else {
+    resolvedSource = resolveSource({ source, pin });
+  }
+
   try {
     const { sourceDir, sourceCommit, pin: resolvedPin } = resolvedSource;
     const { config } = tryLoadHostConfig(rootDir, configPath);
     const sourceRoot = assertSafeRelativePath(config.skills.sourceRoot || 'ops/agent-skills', 'skills.sourceRoot');
-    const lockState = readLockfileState(rootDir);
-    const existingLock = lockState.state === 'ok' ? lockState.lock : null;
 
     const includeFactories = typeof withFactories === 'boolean'
       ? withFactories
@@ -888,6 +986,7 @@ export function syncRepo({
           expectedSourceCommit: sourceCommit,
           expectedPin: resolvedPin,
           hasExplicitPin: pin !== null,
+          pinResolveError,
           expectedSourceRoot: sourceRoot,
           requestedWithFactories: withFactories,
           enforceExpectedSet: true,
@@ -1459,7 +1558,15 @@ export function doctorRepo({ cwd = process.cwd(), configPath = null } = {}) {
 
   const lockState = readLockfileState(rootDir);
   const lock = lockState.state === 'ok' ? lockState.lock : null;
-  const sourceRoot = config?.skills?.sourceRoot || lock?.sourceRoot || 'ops/agent-skills';
+  const rawConfigSourceRoot = configValid ? (config.skills.sourceRoot || 'ops/agent-skills') : null;
+  const configSourceRootUnsafe = rawConfigSourceRoot !== null && !isSafeRelativePath(rawConfigSourceRoot);
+  const normalizedConfigSourceRoot = rawConfigSourceRoot !== null && !configSourceRootUnsafe
+    ? assertSafeRelativePath(rawConfigSourceRoot, 'skills.sourceRoot')
+    : null;
+  const rawFallbackSourceRoot = normalizedConfigSourceRoot || lock?.sourceRoot || 'ops/agent-skills';
+  const sourceRoot = isSafeRelativePath(rawFallbackSourceRoot)
+    ? assertSafeRelativePath(rawFallbackSourceRoot, 'skills.sourceRoot')
+    : 'ops/agent-skills';
   const generatedTargets = config?.skills?.generatedTargets || ['.agents/skills', '.claude/skills'];
   const includeFactories = typeof lock?.includeFactories === 'boolean'
     ? lock.includeFactories
@@ -1532,7 +1639,9 @@ export function doctorRepo({ cwd = process.cwd(), configPath = null } = {}) {
   }
 
   // 8. Lockfile integrity
-  if (lockState.state === 'missing') {
+  if (configSourceRootUnsafe) {
+    push('lockfile.integrity', 'fail', `Unsafe skills.sourceRoot in config: ${String(rawConfigSourceRoot)}`);
+  } else if (lockState.state === 'missing') {
     push('lockfile.integrity', 'warn', `Lockfile not found (${LOCKFILE_RELPATH}); run \`ai-workflow sync\` to generate`);
   } else if (lockState.state !== 'ok') {
     push('lockfile.integrity', 'fail', lockState.detail);
@@ -1540,7 +1649,7 @@ export function doctorRepo({ cwd = process.cwd(), configPath = null } = {}) {
     const lockRes = validateLockfileIntegrity({
       rootDir,
       lock,
-      expectedSourceRoot: configValid ? config.skills.sourceRoot : null,
+      expectedSourceRoot: normalizedConfigSourceRoot,
       enforceExpectedSet: false,
     });
     if (lockRes.problems.length === 0) {
