@@ -16,8 +16,9 @@
     "node": ">=20.0.0"
   },
   "scripts": {
-    "syntax-check": "sh -n core/handshake.sh && sh -n core/verify-local-ci.sh && sh -n skills/factories/review-factory/scripts/scan.sh && sh -n skills/factories/review-factory/scripts/watch.sh && for f in bin/*.mjs core/*.mjs scripts/*.mjs; do node --check \"$f\" || exit 1; done",
-    "test": "node --test 'tests/**/*.test.mjs'",
+    "syntax-check": "sh -n core/handshake.sh && sh -n core/verify-local-ci.sh && sh -n skills/factories/review-factory/scripts/scan.sh && sh -n skills/factories/review-factory/scripts/watch.sh && for f in bin/*.mjs core/*.mjs scripts/*.mjs; do node --check \"$f\" || exit 1; done && if [ -d packages ]; then find packages -type f -name '*.mjs' -exec sh -c 'for f do node --check \"$f\" || exit 1; done' sh {} +; fi",
+    "test": "sh -c 'pkg=$(find packages -type f -name \"*.test.mjs\" 2>/dev/null || true); if [ -n \"$pkg\" ]; then node --test \"tests/**/*.test.mjs\" $pkg; else node --test \"tests/**/*.test.mjs\"; fi'",
+    "test:contracts": "node --test tests/contracts.test.mjs",
     "leak-check": "node scripts/leak-check.mjs",
     "validate-examples": "node scripts/validate-examples.mjs",
     "verify": "npm run syntax-check && npm run leak-check && npm run validate-examples && npm test"
