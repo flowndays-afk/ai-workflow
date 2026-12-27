@@ -95,7 +95,7 @@
   },
   "ci": {
     "mode": "local",
-    "localGateCommand": "npm run verify",
+    "localGateCommand": "env -u HS_CONFIG_LOADER -u HS_CONFIG_REF npm run verify",
     "affectedCommand": null,
     "buildCommand": null,
     "lockfilePath": null,

@@ -3,16 +3,19 @@
 // Zero external dependencies.
 //
 // Security invariants:
-//   1. Governance runtime (handshake.sh, config-loader.mjs, verify-local-ci.sh,
-//      and companion modules) is ALWAYS extracted from an explicit owner-approved
-//      full Git commit OID (--pin <40-hex|64-hex>), never from a mutable branch,
-//      tag, HEAD, or candidate working tree.
+//   1. Governance runtime (scripts/self-host.mjs, core/handshake.sh,
+//      core/config-loader.mjs, core/verify-local-ci.sh, and companion modules)
+//      is ALWAYS extracted from an explicit owner-approved full Git commit OID
+//      (--pin <64-hex|40-hex>), never from a mutable branch, tag, HEAD, or
+//      candidate working tree.
 //   2. Host policy (workflow.config.json) is ALWAYS read from the trusted base
-//      Git ref (--base, default origin/main) using the pinned config-loader.mjs.
+//      Git ref (--base, default origin/main -> refs/remotes/origin/main) using
+//      the pinned config-loader.mjs.
 //   3. No files are copied or vendored into the host repository; extraction uses
-//      a private 0700 temporary directory deleted on exit.
-//   4. Candidate gate execution runs with write credentials, Git/NPM configs,
-//      handshake tokens, and NODE_OPTIONS/NODE_PATH stripped and an isolated HOME.
+//      a private 0700 temporary directory deleted on exit (including SIGINT/SIGTERM).
+//   4. Gate execution ALWAYS runs inside a disposable clone with `origin` removed,
+//      write credentials/tokens/Git/NPM configs/NODE_OPTIONS/NODE_PATH stripped,
+//      and a fresh empty HOME. (Not an OS sandbox: see docs/self-host.md.)
 //   5. Zero automatic pin promotion: mismatches fail closed.
 
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -35,6 +38,7 @@ const GIT_REPO_ENV_VARS = Object.freeze([
 const RUNTIME_REQUIRED_FILES = Object.freeze([
   'package.json',
   'bin/cli.mjs',
+  'scripts/self-host.mjs',
   'core/handshake.sh',
   'core/config-loader.mjs',
   'core/verify-local-ci.sh',
@@ -131,20 +135,27 @@ function validateRefName(ref, label = '--base') {
 
 function resolveCommit(repoDir, ref, label = 'ref') {
   const env = cleanGitEnv();
-  const res = spawnSync('git', ['-C', repoDir, 'rev-parse', '--verify', `${ref}^{commit}`], {
-    encoding: 'utf8',
-    env,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  if (res.status !== 0) {
-    const detail = (res.stderr || '').trim() || 'ref not found';
-    throw new Error(`Unable to resolve ${label} "${ref}" in ${repoDir}: ${detail}`);
+  // Prefer refs/remotes/<name> for remote-tracking refs like origin/main so a local tag cannot shadow them ([5-N4]).
+  const candidates = (label === '--base' && ref.startsWith('origin/'))
+    ? [`refs/remotes/${ref}^{commit}`, `${ref}^{commit}`]
+    : [`${ref}^{commit}`];
+  let lastErr = 'ref not found';
+  for (const expr of candidates) {
+    const res = spawnSync('git', ['-C', repoDir, 'rev-parse', '--verify', expr], {
+      encoding: 'utf8',
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    if (res.status === 0) {
+      const sha = (res.stdout || '').trim();
+      if (!GIT_OID_RE.test(sha)) {
+        throw new Error(`Resolved ${label} "${ref}" is not a valid Git OID: ${sha}`);
+      }
+      return sha;
+    }
+    lastErr = (res.stderr || '').trim() || lastErr;
   }
-  const sha = (res.stdout || '').trim();
-  if (!GIT_OID_RE.test(sha)) {
-    throw new Error(`Resolved ${label} "${ref}" is not a valid Git OID: ${sha}`);
-  }
-  return sha;
+  throw new Error(`Unable to resolve ${label} "${ref}" in ${repoDir}: ${lastErr}`);
 }
 
 function assertRegularBlob(repoDir, commit, relPath, label = 'file') {
@@ -178,6 +189,27 @@ function extractBlobToFile(repoDir, commit, relPath, dstAbs) {
   fs.mkdirSync(path.dirname(dstAbs), { recursive: true });
   fs.writeFileSync(dstAbs, buf);
   fs.chmodSync(dstAbs, isExec || relPath.endsWith('.sh') ? 0o755 : 0o644);
+}
+
+function withSignalCleanup(dirs, fn) {
+  const cleanup = () => {
+    for (const d of dirs) {
+      try { fs.rmSync(d, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+  };
+  const onSig = (sig) => {
+    cleanup();
+    process.exit(sig === 'SIGINT' ? 130 : 143);
+  };
+  process.on('SIGINT', onSig);
+  process.on('SIGTERM', onSig);
+  try {
+    return fn();
+  } finally {
+    process.off('SIGINT', onSig);
+    process.off('SIGTERM', onSig);
+    cleanup();
+  }
 }
 
 export function extractPinnedRuntime(runtimeRepo, pinOid) {
@@ -268,7 +300,7 @@ export function verifySelfHostPin({
   checkNoSelfVendoring(hostDir);
 
   const rt = extractPinnedRuntime(rtRepo, validPin);
-  try {
+  return withSignalCleanup([rt.runtimeDir], () => {
     const policy = readPolicyFromBase(hostDir, baseCommit, rt.loaderPath);
     const localGateCommand = policy.ci?.localGateCommand || null;
     if (!localGateCommand) {
@@ -286,9 +318,7 @@ export function verifySelfHostPin({
       protectedPathsCount: Array.isArray(policy.paths?.protected) ? policy.paths.protected.length : 0,
       trustRootCount: Array.isArray(policy.paths?.trustRoot) ? policy.paths.trustRoot.length : 0,
     };
-  } finally {
-    rt.cleanup();
-  }
+  });
 }
 
 export function runPinnedHandshake({
@@ -316,11 +346,9 @@ export function runPinnedHandshake({
   checkNoSelfVendoring(hostDir);
 
   const rt = extractPinnedRuntime(rtRepo, validPin);
-  try {
+  return withSignalCleanup([rt.runtimeDir], () => {
     const policy = readPolicyFromBase(hostDir, baseCommit, rt.loaderPath);
-    const env = { ...process.env };
-    delete env.NODE_OPTIONS;
-    delete env.NODE_PATH;
+    const env = cleanGitEnv(process.env);
     delete env.BASH_ENV;
     delete env.ENV;
     delete env.SHELLOPTS;
@@ -341,9 +369,7 @@ export function runPinnedHandshake({
       runtimeCommit: rt.runtimeCommit,
       baseCommit,
     };
-  } finally {
-    rt.cleanup();
-  }
+  });
 }
 
 export function runPinnedGate({
@@ -365,7 +391,9 @@ export function runPinnedGate({
   }
   const validBase = validateRefName(base);
   const baseCommit = resolveCommit(hostDir, validBase, '--base');
-  const candidateCommit = candidate ? resolveCommit(hostDir, validateRefName(candidate, '--candidate'), '--candidate') : null;
+  const checkoutCommit = candidate
+    ? resolveCommit(hostDir, validateRefName(candidate, '--candidate'), '--candidate')
+    : resolveCommit(hostDir, 'HEAD', 'HEAD');
   checkNoSelfVendoring(hostDir);
 
   const rt = extractPinnedRuntime(rtRepo, validPin);
@@ -376,27 +404,26 @@ export function runPinnedGate({
   fs.mkdirSync(isolatedTmp, { recursive: true, mode: 0o700 });
   fs.chmodSync(isolatedRoot, 0o700);
 
-  let workDir = hostDir;
-  let tmpCloneDir = null;
-  try {
+  return withSignalCleanup([rt.runtimeDir, isolatedRoot], () => {
     const policy = readPolicyFromBase(hostDir, baseCommit, rt.loaderPath);
     const localGateCommand = policy.ci?.localGateCommand;
     if (!localGateCommand || typeof localGateCommand !== 'string') {
       throw new Error(`Host policy at ${baseCommit} is missing ci.localGateCommand`);
     }
 
-    if (candidateCommit) {
-      tmpCloneDir = path.join(isolatedRoot, 'checkout');
-      const cloneEnv = cleanGitEnv();
-      const clone = spawnSync('git', ['clone', '--no-hardlinks', '--quiet', hostDir, tmpCloneDir], {
-        env: cloneEnv,
-        encoding: 'utf8',
-      });
-      if (clone.status !== 0) {
-        throw new Error(`Failed to clone isolated gate checkout: ${(clone.stderr || '').trim()}`);
-      }
+    // Always run candidate code inside a disposable clone with `origin` removed ([5-F1]).
+    const tmpCloneDir = path.join(isolatedRoot, 'checkout');
+    const cloneEnv = cleanGitEnv();
+    const clone = spawnSync('git', ['clone', '--no-hardlinks', '--quiet', hostDir, tmpCloneDir], {
+      env: cloneEnv,
+      encoding: 'utf8',
+    });
+    if (clone.status !== 0) {
+      throw new Error(`Failed to clone isolated gate checkout: ${(clone.stderr || '').trim()}`);
+    }
+    if (candidate) {
       execFileSync('git', ['-C', tmpCloneDir, 'checkout', '--detach', '--quiet', baseCommit], { env: cloneEnv });
-      const merge = spawnSync('git', ['-C', tmpCloneDir, 'merge', '--no-commit', '--no-ff', candidateCommit], {
+      const merge = spawnSync('git', ['-C', tmpCloneDir, 'merge', '--no-commit', '--no-ff', checkoutCommit], {
         env: {
           ...cloneEnv,
           GIT_AUTHOR_NAME: 'ai-workflow-gate',
@@ -407,14 +434,17 @@ export function runPinnedGate({
         encoding: 'utf8',
       });
       if (merge.status !== 0) {
-        throw new Error(`Trial merge failed between base ${baseCommit} and candidate ${candidateCommit}: ${(merge.stderr || merge.stdout || '').trim()}`);
+        throw new Error(`Trial merge failed between base ${baseCommit} and candidate ${checkoutCommit}: ${(merge.stderr || merge.stdout || '').trim()}`);
       }
-      workDir = tmpCloneDir;
+    } else {
+      execFileSync('git', ['-C', tmpCloneDir, 'checkout', '--detach', '--quiet', checkoutCommit], { env: cloneEnv });
     }
+    // Remove origin so candidate code cannot push to or inspect the caller repository's config/credentials.
+    spawnSync('git', ['-C', tmpCloneDir, 'remote', 'remove', 'origin'], { env: cloneEnv, encoding: 'utf8' });
 
     const isolatedEnv = buildIsolatedCandidateEnv(process.env, isolatedHome, isolatedTmp);
     const res = spawnSync('sh', ['-c', localGateCommand], {
-      cwd: workDir,
+      cwd: tmpCloneDir,
       env: isolatedEnv,
       stdio: 'inherit',
     });
@@ -423,13 +453,10 @@ export function runPinnedGate({
       status: res.status ?? 1,
       runtimeCommit: rt.runtimeCommit,
       baseCommit,
-      candidateCommit,
+      candidateCommit: candidate ? checkoutCommit : null,
       localGateCommand,
     };
-  } finally {
-    fs.rmSync(isolatedRoot, { recursive: true, force: true });
-    rt.cleanup();
-  }
+  });
 }
 
 function parseCliArgs(argv) {
@@ -507,7 +534,7 @@ if (isEntrypoint) {
       process.exitCode = res.status;
     } else if (command === 'gate') {
       const res = runPinnedGate(opts);
-      console.log(`TRUST_BOUNDARY: runtime=${res.runtimeCommit} policy_base=${res.baseCommit} gate="${res.localGateCommand}" candidate_env=isolated status=${res.status}`);
+      console.log(`TRUST_BOUNDARY: runtime=${res.runtimeCommit} policy_base=${res.baseCommit} gate="${res.localGateCommand}" candidate_env=isolated verdict=tests-only status=${res.status}`);
       process.exitCode = res.status;
     }
   } catch (err) {

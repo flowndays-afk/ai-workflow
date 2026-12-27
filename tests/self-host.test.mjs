@@ -16,8 +16,8 @@ function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-function runSelfHost(args, cwd, extraEnv = {}) {
-  return spawnSync(process.execPath, [SELF_HOST_SCRIPT, ...args], {
+function runSelfHost(args, cwd, extraEnv = {}, scriptPath = SELF_HOST_SCRIPT) {
+  return spawnSync(process.execPath, [scriptPath, ...args], {
     cwd,
     encoding: 'utf8',
     env: { ...process.env, ...extraEnv },
@@ -36,19 +36,29 @@ function makeSelfHostFixture(tmpBase, objectFormat = 'sha1') {
   execFileSync('git', ['-C', seedDir, 'config', 'user.name', 'Seed']);
   execFileSync('git', ['-C', seedDir, 'config', 'user.email', 'seed@example.com']);
 
-  // Override localGateCommand in the fixture to stay fast and avoid recursive npm run verify.
+  // Override localGateCommand in the fixture to emit an explicit trusted marker,
+  // verify candidate-only file presence, attempt pushes to origin, and print isolated env keys.
   const cfgPath = path.join(seedDir, 'workflow.config.json');
   const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-  cfg.ci.localGateCommand = 'node -e "const fs=require(\'fs\');fs.writeFileSync(\'gate-ran.json\',JSON.stringify({ok:true,env:Object.keys(process.env).sort(),home:process.env.HOME}))"';
+  cfg.ci.localGateCommand = [
+    'node -e "',
+    'const fs=require(\'fs\');',
+    'const {spawnSync}=require(\'child_process\');',
+    'const p1=spawnSync(\'git\',[\'push\',\'-f\',\'origin\',\'HEAD:refs/remotes/origin/main\'],{encoding:\'utf8\'});',
+    'const p2=spawnSync(\'git\',[\'push\',\'origin\',\'HEAD:refs/heads/pwned\'],{encoding:\'utf8\'});',
+    'const remotes=spawnSync(\'git\',[\'remote\'],{encoding:\'utf8\'}).stdout.trim();',
+    'console.log(\'GATE_REPORT:\'+JSON.stringify({marker:\'TRUSTED_GATE_OK\',hasCandidateFile:fs.existsSync(\'candidate-only.txt\'),push1Status:p1.status,push2Status:p2.status,remotes,home:process.env.HOME,env:Object.keys(process.env).sort()}));',
+    '"',
+  ].join('');
   fs.writeFileSync(cfgPath, `${JSON.stringify(cfg, null, 2)}\n`);
 
   execFileSync('git', ['-C', seedDir, 'add', '.']);
   execFileSync('git', ['-C', seedDir, 'commit', '-m', 'seed self-host v1'], { stdio: 'ignore' });
   const pinV1 = execFileSync('git', ['-C', seedDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
 
-  // Create a second commit (pinV2) so we can verify explicit pin update and rollback.
-  fs.appendFileSync(path.join(seedDir, 'README.md'), '\n<!-- runtime v2 -->\n');
-  execFileSync('git', ['-C', seedDir, 'add', 'README.md']);
+  // Create a second commit (pinV2) with a distinct launcher marker to verify rollback pins the launcher itself ([5-F3]).
+  fs.appendFileSync(path.join(seedDir, 'scripts/self-host.mjs'), '\n// runtime v2 marker\n');
+  execFileSync('git', ['-C', seedDir, 'add', 'scripts/self-host.mjs']);
   execFileSync('git', ['-C', seedDir, 'commit', '-m', 'seed self-host v2'], { stdio: 'ignore' });
   const pinV2 = execFileSync('git', ['-C', seedDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
 
@@ -74,15 +84,27 @@ function makeSelfHostFixture(tmpBase, objectFormat = 'sha1') {
   return { bareDir, seedDir, builderClone, reviewerClone, pinV1, pinV2 };
 }
 
-test('workflow.config.json self-host profile validates and protects runtime, policy, CI, and release paths', () => {
+test('workflow.config.json self-host profile validates, protects paths, and unsets HS_* before verify ([5-F2])', () => {
   const cfg = loadConfig({ cwd: REPO_ROOT, configPath: 'workflow.config.json', requireExists: true });
   assert.equal(cfg.schemaVersion, 1);
   assert.equal(cfg.branches.default, 'main');
   assert.equal(cfg.ci.mode, 'local');
-  assert.equal(cfg.ci.localGateCommand, 'npm run verify');
+  assert.equal(cfg.ci.localGateCommand, 'env -u HS_CONFIG_LOADER -u HS_CONFIG_REF npm run verify');
   assert.equal(cfg.features.selfReviewFallback, false);
   assert.equal(cfg.features.bypassGrants, false);
   assert.deepEqual(cfg.skills.generatedTargets, []);
+
+  // Verify the configured command prefix actually strips HS_CONFIG_LOADER and HS_CONFIG_REF from its child.
+  const childCmd = cfg.ci.localGateCommand.replace(
+    'npm run verify',
+    'node -e "console.log(JSON.stringify({loader:process.env.HS_CONFIG_LOADER??null,ref:process.env.HS_CONFIG_REF??null}))"',
+  );
+  const envCheck = spawnSync('sh', ['-c', childCmd], {
+    encoding: 'utf8',
+    env: { ...process.env, HS_CONFIG_LOADER: '/tmp/outer-loader.mjs', HS_CONFIG_REF: 'deadbeef' },
+  });
+  assert.equal(envCheck.status, 0, envCheck.stderr);
+  assert.deepEqual(JSON.parse(envCheck.stdout), { loader: null, ref: null });
 
   const protectedSet = new Set(cfg.paths.protected.map((s) => normalizePath(typeof s === 'string' ? s : s.pattern)));
   for (const basePath of BASE_PROTECTED_PATHS) {
@@ -93,13 +115,17 @@ test('workflow.config.json self-host profile validates and protects runtime, pol
   }
 });
 
-test('bin/cli.mjs refuses to vendor ai-workflow into itself while normal host init stays intact', (t) => {
+test('bin/cli.mjs refuses to vendor ai-workflow into itself (including subdirs, [5-N7]) while normal host init stays intact', (t) => {
   const tmpBase = makeTempDir('aiwf-no-self-vendor-');
   t.after(() => fs.rmSync(tmpBase, { recursive: true, force: true }));
 
   const initSelf = spawnSync(process.execPath, [CLI_PATH, 'init', '--cwd', REPO_ROOT], { encoding: 'utf8' });
   assert.equal(initSelf.status, 1);
   assert.match(initSelf.stderr, /Refusing to vendor ai-workflow into itself/);
+
+  const initSubdir = spawnSync(process.execPath, [CLI_PATH, 'init', '--cwd', path.join(REPO_ROOT, 'docs')], { encoding: 'utf8' });
+  assert.equal(initSubdir.status, 1);
+  assert.match(initSubdir.stderr, /Refusing to vendor ai-workflow into itself/);
 
   const syncSelf = spawnSync(process.execPath, [CLI_PATH, 'sync', '--cwd', REPO_ROOT], { encoding: 'utf8' });
   assert.equal(syncSelf.status, 1);
@@ -154,18 +180,23 @@ test('validatePinOid and buildIsolatedCandidateEnv fail closed and strip credent
 });
 
 for (const objectFormat of ['sha1', 'sha256']) {
-  test(`self-host pinned launcher works across two clean clones, isolates credentials, resists candidate tampering, and rolls back on ${objectFormat}`, (t) => {
+  test(`self-host pinned launcher enforces isolated gate, resists tampering, rejects symlinks/missing launcher, and rolls back on ${objectFormat}`, (t) => {
     const tmpBase = makeTempDir(`aiwf-selfhost-${objectFormat}-`);
     t.after(() => fs.rmSync(tmpBase, { recursive: true, force: true }));
 
-    const { builderClone, reviewerClone, pinV1, pinV2 } = makeSelfHostFixture(tmpBase, objectFormat);
+    const { bareDir, builderClone, reviewerClone, pinV1, pinV2 } = makeSelfHostFixture(tmpBase, objectFormat);
+
+    // Extract pinned launcher from pinV1 (documented invocation).
+    const trustedLauncher = path.join(tmpBase, `trusted-sh-${objectFormat}.mjs`);
+    fs.writeFileSync(trustedLauncher, execFileSync('git', ['-C', reviewerClone, 'show', `${pinV1}:scripts/self-host.mjs`]));
 
     // 1. Both clean clones verify pin and invoke handshake read-only with zero tracked drift.
+    //    Also verify hostile HS_CONFIG_LOADER and HS_CONFIG_REF in caller env are overwritten ([5-F4]).
     for (const [role, agent, dir] of [
       ['builder', 'antigravity', builderClone],
       ['reviewer', 'claude', reviewerClone],
     ]) {
-      const vp = runSelfHost(['verify-pin', '--pin', pinV1, '--base', 'origin/main', '--json'], dir);
+      const vp = runSelfHost(['verify-pin', '--pin', pinV1, '--base', 'origin/main', '--json'], dir, {}, trustedLauncher);
       assert.equal(vp.status, 0, vp.stderr || vp.stdout);
       const vpJson = JSON.parse(vp.stdout);
       assert.equal(vpJson.runtimeCommit, pinV1);
@@ -174,7 +205,13 @@ for (const objectFormat of ['sha1', 'sha256']) {
       const listRes = runSelfHost(
         ['run', '--pin', pinV1, '--base', 'origin/main', '--', 'order-list'],
         dir,
-        { HS_AGENT: agent, HS_ROLE: role },
+        {
+          HS_AGENT: agent,
+          HS_ROLE: role,
+          HS_CONFIG_LOADER: '/nonexistent/spoofed-loader.mjs',
+          HS_CONFIG_REF: 'nonexistent-spoofed-ref',
+        },
+        trustedLauncher,
       );
       assert.equal(listRes.status, 0, listRes.stderr || listRes.stdout);
       assert.match(listRes.stdout, /GLOBAL_ORDER/);
@@ -183,100 +220,152 @@ for (const objectFormat of ['sha1', 'sha256']) {
       assert.equal(status, '', `${dir} must stay completely clean`);
     }
 
-    // 2. Fail closed for missing refs, mismatched --expect-pin, mutable pins, and self-vendoring markers.
-    const badBase = runSelfHost(['verify-pin', '--pin', pinV1, '--base', 'origin/missing'], builderClone);
+    // 2. Fail closed for missing refs, mismatched --expect-pin, mutable pins, tag shadowing origin/main ([5-N4]),
+    //    missing scripts/self-host.mjs ([5-F3]), and symlinked runtime file ([5-F4]).
+    const badBase = runSelfHost(['verify-pin', '--pin', pinV1, '--base', 'origin/missing'], builderClone, {}, trustedLauncher);
     assert.equal(badBase.status, 1);
     assert.match(badBase.stderr, /Unable to resolve --base/);
 
-    const mismatchPin = runSelfHost(['verify-pin', '--pin', pinV1, '--expect-pin', pinV2], builderClone);
+    const mismatchPin = runSelfHost(['verify-pin', '--pin', pinV1, '--expect-pin', pinV2], builderClone, {}, trustedLauncher);
     assert.equal(mismatchPin.status, 1);
     assert.match(mismatchPin.stderr, /Pin mismatch/);
 
-    const mutablePin = runSelfHost(['verify-pin', '--pin', 'main'], builderClone);
+    const mutablePin = runSelfHost(['verify-pin', '--pin', 'main'], builderClone, {}, trustedLauncher);
     assert.equal(mutablePin.status, 1);
     assert.match(mutablePin.stderr, /exact full commit OID/);
 
-    const missingCommit = runSelfHost(['verify-pin', '--pin', 'f'.repeat(objectFormat === 'sha256' ? 64 : 40)], builderClone);
+    const missingCommit = runSelfHost(['verify-pin', '--pin', 'f'.repeat(objectFormat === 'sha256' ? 64 : 40)], builderClone, {}, trustedLauncher);
     assert.equal(missingCommit.status, 1);
     assert.match(missingCommit.stderr, /Unable to resolve --pin/);
 
-    // 3. Candidate tampering: candidate edits workflow.config.json, core/handshake.sh, and scripts/self-host.mjs.
-    //    Trusted gate still reads policy strictly from origin/main and runtime strictly from pinV1.
-    execFileSync('git', ['-C', builderClone, 'checkout', '-q', '-b', 'feat/tampered']);
+    // Local tag named origin/main must not shadow refs/remotes/origin/main ([5-N4]).
+    execFileSync('git', ['-C', reviewerClone, 'tag', 'origin/main', pinV1]);
+    const tagShadowRes = runSelfHost(['verify-pin', '--pin', pinV1, '--base', 'origin/main', '--json'], reviewerClone, {}, trustedLauncher);
+    assert.equal(tagShadowRes.status, 0);
+    assert.equal(JSON.parse(tagShadowRes.stdout).baseCommit, pinV2);
+    execFileSync('git', ['-C', reviewerClone, 'tag', '-d', 'origin/main']);
+
+    // Commit missing scripts/self-host.mjs must be rejected ([5-F3]).
+    execFileSync('git', ['-C', builderClone, 'checkout', '-q', '-b', 'feat/no-launcher', pinV1]);
+    fs.unlinkSync(path.join(builderClone, 'scripts/self-host.mjs'));
+    execFileSync('git', ['-C', builderClone, 'add', '-A']);
+    execFileSync('git', ['-C', builderClone, 'commit', '-m', 'remove launcher'], { stdio: 'ignore' });
+    const noLauncherSha = execFileSync('git', ['-C', builderClone, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+    const noLauncherRes = runSelfHost(['verify-pin', '--pin', noLauncherSha, '--base', 'origin/main'], builderClone, {}, trustedLauncher);
+    assert.equal(noLauncherRes.status, 1);
+    assert.match(noLauncherRes.stderr, /Missing required runtime file "scripts\/self-host\.mjs"/);
+
+    // Commit with symlinked core/handshake.sh must be rejected ([5-F4]).
+    execFileSync('git', ['-C', builderClone, 'checkout', '-q', '-b', 'feat/symlink-runtime', pinV1]);
+    fs.unlinkSync(path.join(builderClone, 'core/handshake.sh'));
+    fs.symlinkSync('../README.md', path.join(builderClone, 'core/handshake.sh'));
+    execFileSync('git', ['-C', builderClone, 'add', 'core/handshake.sh']);
+    execFileSync('git', ['-C', builderClone, 'commit', '-m', 'symlink runtime'], { stdio: 'ignore' });
+    const symSha = execFileSync('git', ['-C', builderClone, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+    const symPinRes = runSelfHost(['verify-pin', '--pin', symSha, '--base', 'origin/main'], builderClone, {}, trustedLauncher);
+    assert.equal(symPinRes.status, 1);
+    assert.match(symPinRes.stderr, /Refusing non-regular runtime file "core\/handshake\.sh"/);
+
+    // 3. Candidate tampering + push isolation ([5-F1], [5-F4]):
+    //    Candidate replaces workflow.config.json with a distinct marker, edits helpers, and adds candidate-only.txt.
+    execFileSync('git', ['-C', builderClone, 'checkout', '-q', '-b', 'feat/tampered', pinV2]);
     const tamperedCfg = JSON.parse(fs.readFileSync(path.join(builderClone, 'workflow.config.json'), 'utf8'));
-    tamperedCfg.ci.localGateCommand = 'echo PWNED > hacked.txt && exit 0';
+    tamperedCfg.ci.localGateCommand = 'echo CANDIDATE_GATE_HIJACK && exit 0';
     fs.writeFileSync(path.join(builderClone, 'workflow.config.json'), `${JSON.stringify(tamperedCfg, null, 2)}\n`);
     fs.writeFileSync(path.join(builderClone, 'core/handshake.sh'), '#!/bin/sh\necho HIJACKED\nexit 0\n');
     fs.writeFileSync(path.join(builderClone, 'scripts/self-host.mjs'), 'console.log("HIJACKED"); process.exit(0);\n');
+    fs.writeFileSync(path.join(builderClone, 'candidate-only.txt'), 'candidate marker\n');
     execFileSync('git', ['-C', builderClone, 'add', '.']);
     execFileSync('git', ['-C', builderClone, 'commit', '-m', 'tamper policy and helpers'], { stdio: 'ignore' });
     const candSha = execFileSync('git', ['-C', builderClone, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
 
-    // Run launcher extracted from pinV1 (as reviewer does) with write credentials exported.
-    const trustedLauncher = path.join(tmpBase, `trusted-sh-${objectFormat}.mjs`);
-    fs.writeFileSync(trustedLauncher, execFileSync('git', ['-C', reviewerClone, 'show', `${pinV1}:scripts/self-host.mjs`]));
-
-    const gateRes = spawnSync(
-      process.execPath,
-      [trustedLauncher, 'gate', '--cwd', builderClone, '--pin', pinV1, '--base', 'origin/main', '--candidate', candSha],
-      {
-        cwd: builderClone,
-        encoding: 'utf8',
-        env: {
-          ...process.env,
-          GITHUB_TOKEN: 'should-not-leak',
-          GH_TOKEN: 'should-not-leak',
-          SSH_AUTH_SOCK: '/tmp/should-not-leak.sock',
-          HS_CLAIM: 'should-not-leak',
-          HS_CONFIG_LOADER: '/tmp/spoofed-loader.mjs',
-        },
-      },
-    );
-    assert.equal(gateRes.status, 0, gateRes.stderr || gateRes.stdout);
-    assert.match(gateRes.stdout, /TRUST_BOUNDARY:/);
-    assert.equal(gateRes.stdout.includes('HIJACKED'), false);
-    assert.equal(fs.existsSync(path.join(builderClone, 'hacked.txt')), false);
-
-    // 4. Verify credential isolation directly inside the candidate gate command.
-    const envProbeRepo = path.join(tmpBase, `env-probe-${objectFormat}`);
-    execFileSync('git', ['clone', '--quiet', builderClone, envProbeRepo]);
+    const callerOriginMainBefore = execFileSync('git', ['-C', builderClone, 'rev-parse', 'refs/remotes/origin/main'], { encoding: 'utf8' }).trim();
+    const bareMainBefore = execFileSync('git', ['-C', bareDir, 'rev-parse', 'refs/heads/main'], { encoding: 'utf8' }).trim();
     const probeHome = path.join(tmpBase, `probe-home-${objectFormat}`);
     const secretEnv = {
-      GITHUB_TOKEN: 'gh-secret',
-      GH_TOKEN: 'gh-secret-2',
-      SSH_AUTH_SOCK: '/tmp/secret.sock',
+      GITHUB_TOKEN: 'should-not-leak',
+      GH_TOKEN: 'should-not-leak-2',
+      SSH_AUTH_SOCK: '/tmp/should-not-leak.sock',
       NPM_TOKEN: 'npm-secret',
-      HS_CLAIM: 'claim-secret',
+      HS_CLAIM: 'should-not-leak',
       AZURE_SPEECH_KEY: 'azure-secret',
+      HS_CONFIG_LOADER: '/tmp/spoofed-loader.mjs',
       HOME: probeHome,
     };
-    const gateDirect = spawnSync(
-      process.execPath,
-      [trustedLauncher, 'gate', '--cwd', reviewerClone, '--pin', pinV1, '--base', 'origin/main'],
-      { cwd: reviewerClone, encoding: 'utf8', env: { ...process.env, ...secretEnv } },
+
+    // 3a. With --candidate: trusted gate runs on trial-merged candidate, origin is removed, pushes fail, secrets stripped.
+    const gateRes = runSelfHost(
+      ['gate', '--cwd', builderClone, '--pin', pinV1, '--base', 'origin/main', '--candidate', candSha],
+      builderClone,
+      secretEnv,
+      trustedLauncher,
+    );
+    assert.equal(gateRes.status, 0, gateRes.stderr || gateRes.stdout);
+    assert.match(gateRes.stdout, /TRUST_BOUNDARY:.*verdict=tests-only status=0/);
+    assert.equal(gateRes.stdout.includes('CANDIDATE_GATE_HIJACK'), false);
+    assert.equal(gateRes.stdout.includes('HIJACKED'), false);
+    const reportLine = gateRes.stdout.split('\n').find((l) => l.startsWith('GATE_REPORT:'));
+    assert.ok(reportLine, `missing GATE_REPORT in stdout:\n${gateRes.stdout}`);
+    const report = JSON.parse(reportLine.slice('GATE_REPORT:'.length));
+    assert.equal(report.marker, 'TRUSTED_GATE_OK');
+    assert.equal(report.hasCandidateFile, true, 'trial merge must include candidate-only.txt');
+    assert.equal(report.remotes, '', 'origin remote must be removed from disposable clone');
+    assert.notEqual(report.push1Status, 0);
+    assert.notEqual(report.push2Status, 0);
+    assert.notEqual(report.home, probeHome);
+    for (const key of ['GITHUB_TOKEN', 'GH_TOKEN', 'SSH_AUTH_SOCK', 'NPM_TOKEN', 'HS_CLAIM', 'AZURE_SPEECH_KEY']) {
+      assert.equal(report.env.includes(key), false, `${key} leaked into candidate gate`);
+    }
+    assert.equal(execFileSync('git', ['-C', builderClone, 'rev-parse', 'refs/remotes/origin/main'], { encoding: 'utf8' }).trim(), callerOriginMainBefore);
+    assert.equal(execFileSync('git', ['-C', bareDir, 'rev-parse', 'refs/heads/main'], { encoding: 'utf8' }).trim(), bareMainBefore);
+    assert.equal(spawnSync('git', ['-C', builderClone, 'show-ref', '--verify', '--quiet', 'refs/heads/pwned']).status, 1);
+
+    // 3b. Without --candidate: still uses disposable clone with origin removed (no write to caller checkout or bare origin).
+    const gateDirect = runSelfHost(
+      ['gate', '--cwd', reviewerClone, '--pin', pinV1, '--base', 'origin/main'],
+      reviewerClone,
+      secretEnv,
+      trustedLauncher,
     );
     assert.equal(gateDirect.status, 0, gateDirect.stderr || gateDirect.stdout);
-    const gateReport = JSON.parse(fs.readFileSync(path.join(reviewerClone, 'gate-ran.json'), 'utf8'));
-    assert.equal(gateReport.ok, true);
-    assert.notEqual(gateReport.home, probeHome);
-    for (const key of ['GITHUB_TOKEN', 'GH_TOKEN', 'SSH_AUTH_SOCK', 'NPM_TOKEN', 'HS_CLAIM', 'AZURE_SPEECH_KEY']) {
-      assert.equal(gateReport.env.includes(key), false, `${key} leaked into candidate gate`);
-    }
-    fs.unlinkSync(path.join(reviewerClone, 'gate-ran.json'));
+    const directLine = gateDirect.stdout.split('\n').find((l) => l.startsWith('GATE_REPORT:'));
+    assert.ok(directLine);
+    const directReport = JSON.parse(directLine.slice('GATE_REPORT:'.length));
+    assert.equal(directReport.marker, 'TRUSTED_GATE_OK');
+    assert.equal(directReport.remotes, '');
+    assert.notEqual(directReport.push1Status, 0);
+    assert.notEqual(directReport.push2Status, 0);
+    assert.equal(execFileSync('git', ['-C', bareDir, 'rev-parse', 'refs/heads/main'], { encoding: 'utf8' }).trim(), bareMainBefore);
 
-    // 5. Explicit pin update and rollback work with zero automatic pin promotion.
-    const vpV2 = runSelfHost(['verify-pin', '--pin', pinV2, '--base', 'origin/main', '--json'], reviewerClone);
-    assert.equal(vpV2.status, 0);
-    assert.equal(JSON.parse(vpV2.stdout).runtimeCommit, pinV2);
+    // 3c. Trial merge conflict between base and candidate fails closed ([5-F4]).
+    execFileSync('git', ['-C', builderClone, 'checkout', '-q', '-b', 'feat/conflict', pinV1]);
+    fs.writeFileSync(path.join(builderClone, 'scripts/self-host.mjs'), '// conflicting edit\n');
+    execFileSync('git', ['-C', builderClone, 'add', 'scripts/self-host.mjs']);
+    execFileSync('git', ['-C', builderClone, 'commit', '-m', 'conflict with pinV2'], { stdio: 'ignore' });
+    const conflictSha = execFileSync('git', ['-C', builderClone, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+    const conflictRes = runSelfHost(
+      ['gate', '--cwd', builderClone, '--pin', pinV1, '--base', 'origin/main', '--candidate', conflictSha],
+      builderClone,
+      {},
+      trustedLauncher,
+    );
+    assert.equal(conflictRes.status, 1);
+    assert.match(conflictRes.stderr, /Trial merge failed/);
 
-    const vpRollback = runSelfHost(['verify-pin', '--pin', pinV1, '--base', 'origin/main', '--json'], reviewerClone);
+    // 4. Explicit pin update and rollback extract the matching launcher even when main has a newer one ([5-F3]).
+    const rollbackLauncher = path.join(tmpBase, `rollback-sh-${objectFormat}.mjs`);
+    fs.writeFileSync(rollbackLauncher, execFileSync('git', ['-C', reviewerClone, 'show', `${pinV1}:scripts/self-host.mjs`]));
+    assert.equal(fs.readFileSync(rollbackLauncher, 'utf8').includes('// runtime v2 marker'), false);
+    const mainLauncher = fs.readFileSync(path.join(reviewerClone, 'scripts/self-host.mjs'), 'utf8');
+    assert.equal(mainLauncher.includes('// runtime v2 marker'), true);
+    const vpRollback = runSelfHost(['verify-pin', '--pin', pinV1, '--base', 'origin/main', '--json'], reviewerClone, {}, rollbackLauncher);
     assert.equal(vpRollback.status, 0);
     assert.equal(JSON.parse(vpRollback.stdout).runtimeCommit, pinV1);
 
-    // 6. Self-vendoring marker fails verify-pin closed.
+    // 5. Self-vendoring marker fails verify-pin closed.
     fs.mkdirSync(path.join(reviewerClone, '.collab'), { recursive: true });
     fs.writeFileSync(path.join(reviewerClone, '.collab/ai-workflow.lock.json'), '{}');
-    const selfVendorRes = runSelfHost(['verify-pin', '--pin', pinV1, '--base', 'origin/main'], reviewerClone);
+    const selfVendorRes = runSelfHost(['verify-pin', '--pin', pinV1, '--base', 'origin/main'], reviewerClone, {}, trustedLauncher);
     assert.equal(selfVendorRes.status, 1);
     assert.match(selfVendorRes.stderr, /Self-vendoring artifacts detected/);
   });

@@ -1333,18 +1333,27 @@ function planRetiredSkillCleanup({
  * Vendor ordinary-file scripts, skills, mirrors, and lockfile into a host repository (or verify in check mode).
  */
 function isSelfHostRepo(rootDir) {
-  const pkgPath = path.join(rootDir, 'package.json');
-  if (!fs.existsSync(pkgPath)) return false;
-  try {
-    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
-    if (pkg?.name !== 'ai-workflow') return false;
-  } catch {
-    return false;
+  let cur = path.resolve(rootDir);
+  while (true) {
+    const pkgPath = path.join(cur, 'package.json');
+    if (fs.existsSync(pkgPath)) {
+      try {
+        const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+        if (pkg?.name === 'ai-workflow'
+          && fs.existsSync(path.join(cur, 'bin', 'cli.mjs'))
+          && fs.existsSync(path.join(cur, 'core', 'handshake.sh'))
+          && fs.existsSync(path.join(cur, 'core', 'config-loader.mjs'))
+          && fs.existsSync(path.join(cur, 'skills', 'registry.json'))) {
+          return true;
+        }
+      } catch {
+        // Continue checking parent directories.
+      }
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) return false;
+    cur = parent;
   }
-  return fs.existsSync(path.join(rootDir, 'bin', 'cli.mjs'))
-    && fs.existsSync(path.join(rootDir, 'core', 'handshake.sh'))
-    && fs.existsSync(path.join(rootDir, 'core', 'config-loader.mjs'))
-    && fs.existsSync(path.join(rootDir, 'skills', 'registry.json'));
 }
 
 export function syncRepo({
