@@ -29,6 +29,20 @@ const LOCKFILE_RELPATH = '.collab/ai-workflow.lock.json';
 const SCHEMA_RELPATH = '.collab/config.schema.json';
 const SCRIPTS_DIR_RELPATH = 'scripts/collab';
 const VALID_PRESETS = new Set(['minimal', 'node-ts', 'python', 'go']);
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const GIT_OID_RE = /^(?:[0-9a-f]{64}|[0-9a-f]{40})$/;
+const LOCKFILE_ALLOWED_KEY_SET = new Set([
+  'schemaVersion',
+  'packageVersion',
+  'sourceCommit',
+  'pin',
+  'includeFactories',
+  'sourceRoot',
+  'scriptsDir',
+  'userOwned',
+  'managedFiles',
+]);
+const LOCKFILE_ENTRY_ALLOWED_KEY_SET = new Set(['sha256', 'executable']);
 
 const COMPANION_SHELL_SCRIPTS = Object.freeze([
   'handshake.sh',
@@ -53,6 +67,10 @@ const TEMPLATE_FILES = Object.freeze([
   ['templates/GEMINI.md', 'GEMINI.md'],
   ['templates/work-order.md', 'docs/work-order-template.md'],
 ]);
+
+function isPlainObject(val) {
+  return val !== null && typeof val === 'object' && !Array.isArray(val);
+}
 
 function readPackageVersion(sourceDir = PACKAGE_ROOT) {
   const pkgPath = path.join(sourceDir, 'package.json');
@@ -79,11 +97,44 @@ function isSafeRelativePath(rel) {
   return true;
 }
 
+function isNormalizedSafeRelativePath(rel) {
+  if (!isSafeRelativePath(rel)) return false;
+  if (rel.includes('\\') || rel.startsWith('./') || rel.endsWith('/') || rel.includes('//')) return false;
+  return path.posix.normalize(rel) === rel;
+}
+
 function assertSafeRelativePath(rel, label = 'path') {
   if (!isSafeRelativePath(rel)) {
     throw new Error(`Unsafe ${label}: ${String(rel)}`);
   }
   return path.posix.normalize(rel.replaceAll('\\', '/'));
+}
+
+function lstatNoSymlinkAncestors(rootDir, relPath) {
+  const parts = relPath.split('/');
+  let cur = path.resolve(rootDir);
+  for (let i = 0; i < parts.length; i += 1) {
+    cur = path.join(cur, parts[i]);
+    let lst;
+    try {
+      lst = fs.lstatSync(cur);
+    } catch (err) {
+      if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) {
+        return { state: 'missing', path: parts.slice(0, i + 1).join('/') };
+      }
+      return { state: 'error', path: parts.slice(0, i + 1).join('/'), error: err?.message || String(err) };
+    }
+    if (lst.isSymbolicLink()) {
+      return { state: 'symlink', path: parts.slice(0, i + 1).join('/') };
+    }
+    if (i < parts.length - 1 && !lst.isDirectory()) {
+      return { state: 'not-directory', path: parts.slice(0, i + 1).join('/') };
+    }
+    if (i === parts.length - 1) {
+      return { state: 'exists', lst, abs: cur };
+    }
+  }
+  return { state: 'missing', path: relPath };
 }
 
 function assertNoSymlinkAncestors(rootDir, relPath) {
@@ -236,17 +287,357 @@ function resolveSource({ source = null, pin = null } = {}) {
   };
 }
 
-function readExistingLock(cwd) {
-  const abs = path.join(cwd, LOCKFILE_RELPATH);
-  if (!fs.existsSync(abs)) return null;
-  try {
-    const lst = fs.lstatSync(abs);
-    if (lst.isSymbolicLink() || !lst.isFile()) return null;
-    const parsed = JSON.parse(fs.readFileSync(abs, 'utf8'));
-    return parsed && typeof parsed === 'object' ? parsed : null;
-  } catch {
-    return null;
+function readLockfileState(cwd) {
+  const stat = lstatNoSymlinkAncestors(cwd, LOCKFILE_RELPATH);
+  if (stat.state === 'missing') {
+    return { state: 'missing', detail: `Missing lockfile: ${LOCKFILE_RELPATH}` };
   }
+  if (stat.state === 'symlink') {
+    return {
+      state: 'symlink',
+      detail: `Lockfile path or parent directory is a symlink (forbidden): ${LOCKFILE_RELPATH} (symlink: ${stat.path})`,
+    };
+  }
+  if (stat.state === 'not-directory') {
+    return { state: 'not-file', detail: `Lockfile parent path is not a directory: ${stat.path}` };
+  }
+  if (stat.state === 'error') {
+    return { state: 'error', detail: `Unable to inspect lockfile ${LOCKFILE_RELPATH}: ${stat.error}` };
+  }
+  if (!stat.lst.isFile()) {
+    return { state: 'not-file', detail: `Lockfile path is not a regular file: ${LOCKFILE_RELPATH}` };
+  }
+  let rawText;
+  try {
+    rawText = fs.readFileSync(stat.abs, 'utf8');
+  } catch (err) {
+    return { state: 'error', detail: `Unable to read lockfile ${LOCKFILE_RELPATH}: ${err?.message || String(err)}` };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch (err) {
+    return { state: 'invalid-json', detail: `Invalid JSON in lockfile ${LOCKFILE_RELPATH}: ${err?.message || String(err)}` };
+  }
+  if (!isPlainObject(parsed)) {
+    return { state: 'not-object', detail: `Invalid lockfile root in ${LOCKFILE_RELPATH} (expected JSON object)` };
+  }
+  return { state: 'ok', lock: parsed };
+}
+
+function readExistingLock(cwd) {
+  const state = readLockfileState(cwd);
+  return state.state === 'ok' ? state.lock : null;
+}
+
+function getMandatoryManagedPaths({ sourceRoot, includeFactories }) {
+  const paths = [
+    SCHEMA_RELPATH,
+    ...COMPANION_SHELL_SCRIPTS.map((name) => `${SCRIPTS_DIR_RELPATH}/${name}`),
+    ...COMPANION_MJS_SCRIPTS.map((name) => `${SCRIPTS_DIR_RELPATH}/${name}`),
+    `${sourceRoot}/core/git-handshake/scripts/handshake.sh`,
+    `${sourceRoot}/core/git-handshake/scripts/config-loader.mjs`,
+  ];
+  if (includeFactories) {
+    paths.push(
+      `${sourceRoot}/factories/review-factory/scripts/scan.sh`,
+      `${sourceRoot}/factories/review-factory/scripts/watch.sh`,
+    );
+  }
+  return Array.from(new Set(paths)).sort();
+}
+
+function validateLockfileIntegrity({
+  rootDir,
+  lock,
+  expectedEntries = null,
+  expectedUserOwned = null,
+  expectedPackageVersion = null,
+  expectedSourceCommit = null,
+  expectedPin = null,
+  hasExplicitPin = false,
+  expectedSourceRoot = null,
+  requestedWithFactories = undefined,
+  enforceExpectedSet = false,
+}) {
+  const schemaProblems = [];
+  const integrityProblems = [];
+  const versionMismatches = [];
+
+  for (const key of Object.keys(lock)) {
+    if (!LOCKFILE_ALLOWED_KEY_SET.has(key)) {
+      schemaProblems.push(`Unexpected lockfile field: ${key}`);
+    }
+  }
+
+  if (lock.schemaVersion !== 1) {
+    schemaProblems.push(`Unsupported lockfile schemaVersion: ${String(lock.schemaVersion)}`);
+  }
+
+  const validPackageVersion = typeof lock.packageVersion === 'string' && lock.packageVersion.trim().length > 0;
+  if (!validPackageVersion) {
+    schemaProblems.push(`Invalid or missing lockfile packageVersion: ${String(lock.packageVersion)}`);
+  }
+
+  const validSourceCommit = lock.sourceCommit === null
+    || (typeof lock.sourceCommit === 'string' && GIT_OID_RE.test(lock.sourceCommit));
+  if (!validSourceCommit) {
+    schemaProblems.push(`Invalid lockfile sourceCommit: ${String(lock.sourceCommit)}`);
+  }
+
+  const validPin = lock.pin === null
+    || (typeof lock.pin === 'string' && lock.pin.trim().length > 0 && !lock.pin.startsWith('-') && !/[\s\0]/.test(lock.pin));
+  if (!validPin) {
+    schemaProblems.push(`Invalid lockfile pin: ${String(lock.pin)}`);
+  }
+
+  const validIncludeFactories = typeof lock.includeFactories === 'boolean';
+  if (!validIncludeFactories) {
+    schemaProblems.push(`Invalid or missing lockfile includeFactories (expected boolean)`);
+  }
+
+  const validSourceRoot = typeof lock.sourceRoot === 'string' && isNormalizedSafeRelativePath(lock.sourceRoot);
+  if (!validSourceRoot) {
+    schemaProblems.push(`Invalid or missing lockfile sourceRoot: ${String(lock.sourceRoot)}`);
+  }
+
+  if (lock.scriptsDir !== SCRIPTS_DIR_RELPATH) {
+    schemaProblems.push(`Invalid lockfile scriptsDir: ${String(lock.scriptsDir)} (expected "${SCRIPTS_DIR_RELPATH}")`);
+  }
+
+  const lockedUserOwnedSet = new Set();
+  const validUserOwned = Array.isArray(lock.userOwned);
+  if (!validUserOwned) {
+    schemaProblems.push(`Invalid or missing lockfile userOwned array`);
+  } else {
+    for (const item of lock.userOwned) {
+      if (typeof item !== 'string' || !isNormalizedSafeRelativePath(item)) {
+        schemaProblems.push(`Unsafe path in lockfile userOwned: ${String(item)}`);
+      } else if (lockedUserOwnedSet.has(item)) {
+        schemaProblems.push(`Duplicate path in lockfile userOwned: ${item}`);
+      } else {
+        lockedUserOwnedSet.add(item);
+      }
+    }
+  }
+
+  if (enforceExpectedSet) {
+    if (expectedPackageVersion !== null && validPackageVersion && lock.packageVersion !== expectedPackageVersion) {
+      versionMismatches.push(
+        `Version mismatch: lockfile packageVersion "${lock.packageVersion}" does not match selected source "${expectedPackageVersion}"`,
+      );
+    }
+    if (validSourceCommit && lock.sourceCommit !== expectedSourceCommit) {
+      versionMismatches.push(
+        `Source commit mismatch: lockfile sourceCommit "${String(lock.sourceCommit)}" does not match selected source "${String(expectedSourceCommit)}"`,
+      );
+    }
+    if (validPin) {
+      if (hasExplicitPin && lock.pin !== expectedPin) {
+        versionMismatches.push(
+          `Pin mismatch: lockfile pin "${String(lock.pin)}" does not match requested --pin "${String(expectedPin)}"`,
+        );
+      } else if (!hasExplicitPin && lock.pin !== null) {
+        versionMismatches.push(
+          `Pin mismatch: lockfile is pinned to "${lock.pin}" while current check is unpinned`,
+        );
+      }
+    }
+  }
+
+  const hasSourceRootMismatch = expectedSourceRoot !== null && validSourceRoot && lock.sourceRoot !== expectedSourceRoot;
+  if (hasSourceRootMismatch) {
+    integrityProblems.push(
+      `Source root mismatch: lockfile sourceRoot "${lock.sourceRoot}" does not match config "${expectedSourceRoot}"`,
+    );
+  }
+  const hasFactoryMismatch = typeof requestedWithFactories === 'boolean'
+    && validIncludeFactories
+    && lock.includeFactories !== requestedWithFactories;
+  if (hasFactoryMismatch) {
+    integrityProblems.push(
+      `Factory selection mismatch: lockfile includeFactories=${lock.includeFactories} does not match requested includeFactories=${requestedWithFactories}`,
+    );
+  }
+  const hasConfigMismatch = hasSourceRootMismatch || hasFactoryMismatch;
+
+  const userOwnedSet = new Set(lockedUserOwnedSet);
+  if (Array.isArray(expectedUserOwned)) {
+    for (const rel of expectedUserOwned) {
+      if (isNormalizedSafeRelativePath(rel)) userOwnedSet.add(rel);
+    }
+    if (validUserOwned && versionMismatches.length === 0 && !hasSourceRootMismatch) {
+      const expectedUserOwnedSet = new Set(expectedUserOwned);
+      for (const rel of expectedUserOwnedSet) {
+        if (!lockedUserOwnedSet.has(rel)) {
+          schemaProblems.push(`Missing userOwned entry in lockfile: ${rel}`);
+        }
+      }
+      for (const rel of lockedUserOwnedSet) {
+        if (!expectedUserOwnedSet.has(rel)) {
+          schemaProblems.push(`Unexpected userOwned entry in lockfile: ${rel}`);
+        }
+      }
+    }
+  }
+
+  const lockedFiles = lock.managedFiles;
+  if (!isPlainObject(lockedFiles)) {
+    schemaProblems.push(`Lockfile ${LOCKFILE_RELPATH} missing managedFiles map`);
+  } else {
+    const lockedEntries = Object.entries(lockedFiles);
+    if (lockedEntries.length === 0) {
+      schemaProblems.push(`Lockfile ${LOCKFILE_RELPATH} managedFiles map is empty`);
+    } else {
+      const lockedMap = new Map();
+      for (const [relPath, meta] of lockedEntries) {
+        if (!isNormalizedSafeRelativePath(relPath)) {
+          integrityProblems.push(`Unsafe path in lockfile: ${relPath}`);
+          continue;
+        }
+        if (userOwnedSet.has(relPath)) {
+          integrityProblems.push(`User-owned file must not appear in lockfile managedFiles: ${relPath}`);
+          continue;
+        }
+
+        let shaValid = false;
+        let execValid = false;
+        if (!isPlainObject(meta)) {
+          integrityProblems.push(`Invalid lockfile entry for ${relPath} (expected object)`);
+        } else {
+          for (const key of Object.keys(meta)) {
+            if (!LOCKFILE_ENTRY_ALLOWED_KEY_SET.has(key)) {
+              integrityProblems.push(`Unexpected field "${key}" in lockfile entry for ${relPath}`);
+            }
+          }
+          if (typeof meta.sha256 === 'string' && SHA256_HEX_RE.test(meta.sha256)) {
+            shaValid = true;
+          } else {
+            integrityProblems.push(`Missing or invalid sha256 digest in lockfile for ${relPath}`);
+          }
+          if (typeof meta.executable === 'boolean') {
+            execValid = true;
+          } else {
+            integrityProblems.push(`Missing or malformed executable flag in lockfile for ${relPath} (expected boolean)`);
+          }
+        }
+        lockedMap.set(relPath, { meta, shaValid, execValid });
+
+        const stat = lstatNoSymlinkAncestors(rootDir, relPath);
+        if (stat.state === 'symlink') {
+          integrityProblems.push(`Vendored path or parent directory is a symlink (forbidden): ${relPath} (symlink: ${stat.path})`);
+          continue;
+        }
+        if (stat.state === 'missing') {
+          integrityProblems.push(`Missing vendored file: ${relPath}`);
+          continue;
+        }
+        if (stat.state === 'not-directory') {
+          integrityProblems.push(`Vendored path parent is not a directory: ${stat.path}`);
+          continue;
+        }
+        if (stat.state === 'error') {
+          integrityProblems.push(`Unable to inspect vendored file: ${relPath} (${stat.error})`);
+          continue;
+        }
+        if (!stat.lst.isFile()) {
+          integrityProblems.push(`Vendored path is not a regular file: ${relPath}`);
+          continue;
+        }
+        if (shaValid) {
+          const actualHash = sha256Buffer(fs.readFileSync(stat.abs));
+          if (actualHash !== meta.sha256) {
+            integrityProblems.push(`Content drift detected: ${relPath}`);
+          }
+        }
+        if (execValid) {
+          const actualExec = (stat.lst.mode & 0o111) !== 0;
+          if (actualExec !== meta.executable) {
+            integrityProblems.push(
+              `Mode drift detected (${actualExec ? '0755' : '0644'} != ${meta.executable ? '0755' : '0644'}): ${relPath}`,
+            );
+          }
+        }
+      }
+
+      const reportedMissing = new Set();
+      const mandatoryRoot = validSourceRoot ? lock.sourceRoot : (expectedSourceRoot || 'ops/agent-skills');
+      const mandatoryFactories = validIncludeFactories ? lock.includeFactories : false;
+      for (const mandPath of getMandatoryManagedPaths({ sourceRoot: mandatoryRoot, includeFactories: mandatoryFactories })) {
+        if (!lockedMap.has(mandPath)) {
+          const mandStat = lstatNoSymlinkAncestors(rootDir, mandPath);
+          const diskNote = mandStat.state === 'missing' ? ' (also missing on disk)' : '';
+          integrityProblems.push(`Missing mandatory managed file entry in lockfile: ${mandPath}${diskNote}`);
+          reportedMissing.add(mandPath);
+        }
+      }
+
+      if (enforceExpectedSet && Array.isArray(expectedEntries)) {
+        const expectedMap = new Map(expectedEntries.map((e) => [e.destRel, e]));
+        if (versionMismatches.length === 0 && !hasConfigMismatch) {
+          for (const entry of expectedEntries) {
+            const rec = lockedMap.get(entry.destRel);
+            if (!rec) {
+              if (!reportedMissing.has(entry.destRel)) {
+                integrityProblems.push(`Missing expected managed file entry in lockfile: ${entry.destRel}`);
+              }
+              continue;
+            }
+            if (rec.shaValid && rec.meta.sha256 !== entry.sha256) {
+              integrityProblems.push(`Lockfile digest mismatch against selected source: ${entry.destRel}`);
+            }
+            if (rec.execValid && rec.meta.executable !== entry.executable) {
+              integrityProblems.push(`Lockfile executable flag mismatch against selected source: ${entry.destRel}`);
+            }
+          }
+          for (const relPath of lockedMap.keys()) {
+            if (!expectedMap.has(relPath)) {
+              integrityProblems.push(`Unexpected managed file entry in lockfile: ${relPath}`);
+            }
+          }
+        } else if (versionMismatches.length > 0 && !hasConfigMismatch) {
+          let added = 0;
+          let removed = 0;
+          let changed = 0;
+          for (const entry of expectedEntries) {
+            const rec = lockedMap.get(entry.destRel);
+            if (!rec) {
+              added += 1;
+            } else if (
+              (rec.shaValid && rec.meta.sha256 !== entry.sha256)
+              || (rec.execValid && rec.meta.executable !== entry.executable)
+            ) {
+              changed += 1;
+            }
+          }
+          for (const relPath of lockedMap.keys()) {
+            if (!expectedMap.has(relPath)) removed += 1;
+          }
+          versionMismatches.push(
+            `Selected source differs from lockfile (${added} added, ${removed} removed, ${changed} changed managed file(s)); re-run \`ai-workflow sync\` to update`,
+          );
+        } else if (versionMismatches.length === 0 && hasConfigMismatch) {
+          for (const entry of expectedEntries) {
+            if (!lockedMap.has(entry.destRel) && !reportedMissing.has(entry.destRel)) {
+              integrityProblems.push(`Missing expected managed file entry in lockfile: ${entry.destRel}`);
+            }
+          }
+          for (const relPath of lockedMap.keys()) {
+            if (!expectedMap.has(relPath)) {
+              integrityProblems.push(`Unexpected managed file entry in lockfile: ${relPath}`);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    schemaProblems,
+    integrityProblems,
+    versionMismatches,
+    problems: [...schemaProblems, ...integrityProblems, ...versionMismatches],
+  };
 }
 
 function detectExistingHostConfig(cwd, explicitConfigPath = null) {
@@ -463,7 +854,8 @@ export function syncRepo({
     const { sourceDir, sourceCommit, pin: resolvedPin } = resolvedSource;
     const { config } = tryLoadHostConfig(rootDir, configPath);
     const sourceRoot = assertSafeRelativePath(config.skills.sourceRoot || 'ops/agent-skills', 'skills.sourceRoot');
-    const existingLock = readExistingLock(rootDir);
+    const lockState = readLockfileState(rootDir);
+    const existingLock = lockState.state === 'ok' ? lockState.lock : null;
 
     const includeFactories = typeof withFactories === 'boolean'
       ? withFactories
@@ -480,53 +872,37 @@ export function syncRepo({
     const preserved = [];
 
     if (check) {
-      if (!existingLock) {
-        problems.push(`Missing or invalid lockfile: ${LOCKFILE_RELPATH}`);
+      let schemaProblems = [];
+      let integrityProblems = [];
+      let versionMismatches = [];
+
+      if (lockState.state !== 'ok') {
+        schemaProblems.push(lockState.detail);
       } else {
-        if (existingLock.schemaVersion !== 1) {
-          problems.push(`Unsupported lockfile schemaVersion: ${String(existingLock.schemaVersion)}`);
-        }
-        const lockedFiles = existingLock.managedFiles;
-        if (!lockedFiles || typeof lockedFiles !== 'object' || Array.isArray(lockedFiles)) {
-          problems.push(`Lockfile ${LOCKFILE_RELPATH} missing managedFiles map`);
-        } else {
-          for (const [relPath, meta] of Object.entries(lockedFiles)) {
-            if (!isSafeRelativePath(relPath)) {
-              problems.push(`Unsafe path in lockfile: ${relPath}`);
-              continue;
-            }
-            const abs = path.join(rootDir, relPath);
-            let lst;
-            try {
-              lst = fs.lstatSync(abs);
-            } catch {
-              problems.push(`Missing vendored file: ${relPath}`);
-              continue;
-            }
-            if (lst.isSymbolicLink()) {
-              problems.push(`Vendored path is a symlink (forbidden): ${relPath}`);
-              continue;
-            }
-            if (!lst.isFile()) {
-              problems.push(`Vendored path is not a regular file: ${relPath}`);
-              continue;
-            }
-            const actualHash = sha256Buffer(fs.readFileSync(abs));
-            if (meta?.sha256 && actualHash !== meta.sha256) {
-              problems.push(`Content drift detected: ${relPath}`);
-            }
-            const actualExec = (lst.mode & 0o111) !== 0;
-            if (typeof meta?.executable === 'boolean' && actualExec !== meta.executable) {
-              problems.push(`Mode drift detected (${actualExec ? '0755' : '0644'} != ${meta.executable ? '0755' : '0644'}): ${relPath}`);
-            }
-          }
-        }
+        const checkRes = validateLockfileIntegrity({
+          rootDir,
+          lock: existingLock,
+          expectedEntries: entries,
+          expectedUserOwned: userOwned,
+          expectedPackageVersion: readPackageVersion(sourceDir),
+          expectedSourceCommit: sourceCommit,
+          expectedPin: resolvedPin,
+          hasExplicitPin: pin !== null,
+          expectedSourceRoot: sourceRoot,
+          requestedWithFactories: withFactories,
+          enforceExpectedSet: true,
+        });
+        schemaProblems = checkRes.schemaProblems;
+        integrityProblems = checkRes.integrityProblems;
+        versionMismatches = checkRes.versionMismatches;
       }
 
       const skillCheck = syncAgentSkills({ rootDir, configPath, check: true });
       if (!skillCheck.ok) {
-        problems.push(...skillCheck.problems);
+        integrityProblems.push(...skillCheck.problems);
       }
+
+      problems.push(...schemaProblems, ...integrityProblems, ...versionMismatches);
 
       return {
         ok: problems.length === 0,
@@ -537,6 +913,9 @@ export function syncRepo({
         pin: resolvedPin,
         wrote,
         preserved,
+        schemaProblems,
+        integrityProblems,
+        versionMismatches,
         problems,
       };
     }
@@ -1078,7 +1457,8 @@ export function doctorRepo({ cwd = process.cwd(), configPath = null } = {}) {
     push('config.valid', 'fail', err instanceof Error ? err.message : String(err));
   }
 
-  const lock = readExistingLock(rootDir);
+  const lockState = readLockfileState(rootDir);
+  const lock = lockState.state === 'ok' ? lockState.lock : null;
   const sourceRoot = config?.skills?.sourceRoot || lock?.sourceRoot || 'ops/agent-skills';
   const generatedTargets = config?.skills?.generatedTargets || ['.agents/skills', '.claude/skills'];
   const includeFactories = typeof lock?.includeFactories === 'boolean'
@@ -1152,47 +1532,22 @@ export function doctorRepo({ cwd = process.cwd(), configPath = null } = {}) {
   }
 
   // 8. Lockfile integrity
-  if (!lock) {
+  if (lockState.state === 'missing') {
     push('lockfile.integrity', 'warn', `Lockfile not found (${LOCKFILE_RELPATH}); run \`ai-workflow sync\` to generate`);
-  } else if (lock.schemaVersion !== 1 || !lock.managedFiles || typeof lock.managedFiles !== 'object' || Array.isArray(lock.managedFiles)) {
-    push('lockfile.integrity', 'fail', `Invalid lockfile format in ${LOCKFILE_RELPATH}`);
+  } else if (lockState.state !== 'ok') {
+    push('lockfile.integrity', 'fail', lockState.detail);
   } else {
-    const lockProblems = [];
-    for (const [relPath, meta] of Object.entries(lock.managedFiles)) {
-      if (!isSafeRelativePath(relPath)) {
-        lockProblems.push(`unsafe path: ${relPath}`);
-        continue;
-      }
-      const abs = path.join(rootDir, relPath);
-      let lst;
-      try {
-        lst = fs.lstatSync(abs);
-      } catch {
-        lockProblems.push(`missing: ${relPath}`);
-        continue;
-      }
-      if (lst.isSymbolicLink()) {
-        lockProblems.push(`symlink: ${relPath}`);
-        continue;
-      }
-      if (!lst.isFile()) {
-        lockProblems.push(`not a file: ${relPath}`);
-        continue;
-      }
-      const actualHash = sha256Buffer(fs.readFileSync(abs));
-      if (meta?.sha256 && actualHash !== meta.sha256) {
-        lockProblems.push(`hash mismatch: ${relPath}`);
-      }
-      const actualExec = (lst.mode & 0o111) !== 0;
-      if (typeof meta?.executable === 'boolean' && actualExec !== meta.executable) {
-        lockProblems.push(`mode mismatch: ${relPath}`);
-      }
-    }
-    if (lockProblems.length === 0) {
+    const lockRes = validateLockfileIntegrity({
+      rootDir,
+      lock,
+      expectedSourceRoot: configValid ? config.skills.sourceRoot : null,
+      enforceExpectedSet: false,
+    });
+    if (lockRes.problems.length === 0) {
       const count = Object.keys(lock.managedFiles).length;
       push('lockfile.integrity', 'pass', `All ${count} lockfile-tracked files match SHA-256 and mode`);
     } else {
-      push('lockfile.integrity', 'fail', `Lockfile integrity failed (${lockProblems.length})`, lockProblems);
+      push('lockfile.integrity', 'fail', `Lockfile integrity failed (${lockRes.problems.length})`, lockRes.problems);
     }
   }
 
@@ -1357,7 +1712,17 @@ export function runCli(argv, io = { out: (s) => console.log(s), err: (s) => cons
       io.out(JSON.stringify(res, null, 2));
     } else if (res.mode === 'check') {
       if (res.ok) io.out('SYNC_OK');
-      else for (const p of res.problems) io.err(`DRIFT: ${p}`);
+      else {
+        const schema = res.schemaProblems ?? [];
+        const integrity = res.integrityProblems ?? [];
+        const version = res.versionMismatches ?? [];
+        for (const p of schema) io.err(`DRIFT: ${p}`);
+        for (const p of integrity) io.err(`DRIFT: ${p}`);
+        for (const p of version) io.err(`VERSION_MISMATCH: ${p}`);
+        if (!res.schemaProblems && !res.integrityProblems && !res.versionMismatches) {
+          for (const p of res.problems) io.err(`DRIFT: ${p}`);
+        }
+      }
     } else {
       io.out(`Synced ai-workflow (sourceRoot: ${res.sourceRoot}, factories: ${res.includeFactories ? 'on' : 'off'}, wrote: ${res.wrote.length}, preserved: ${res.preserved.length})`);
       if (!res.ok) for (const p of res.problems) io.err(`ERROR: ${p}`);

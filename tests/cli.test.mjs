@@ -633,3 +633,299 @@ test('cli doctor and sync --check detect drift, mode loss, symlinks, and invalid
   doc = JSON.parse(badDocRes.stdout);
   assert.equal(doc.checks.find((c) => c.id === 'config.valid').status, 'fail');
 });
+
+function snapshotTree(rootDir) {
+  const out = {};
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir).sort()) {
+      if (entry === '.git') continue;
+      const full = path.join(dir, entry);
+      const rel = path.relative(rootDir, full).split(path.sep).join('/');
+      const lst = fs.lstatSync(full);
+      if (lst.isSymbolicLink()) {
+        out[rel] = { type: 'symlink', target: fs.readlinkSync(full) };
+      } else if (lst.isDirectory()) {
+        out[rel] = { type: 'dir' };
+        walk(full);
+      } else if (lst.isFile()) {
+        out[rel] = {
+          type: 'file',
+          size: lst.size,
+          mode: lst.mode & 0o777,
+          mtimeMs: lst.mtimeMs,
+          content: fs.readFileSync(full, 'base64'),
+        };
+      }
+    }
+  };
+  walk(rootDir);
+  return out;
+}
+
+function makePinnedSourceFixture(tmpBase, objectFormat = 'sha1') {
+  const srcDir = path.join(tmpBase, `src-${objectFormat}`);
+  fs.cpSync(REPO_ROOT, srcDir, {
+    recursive: true,
+    filter: (p) => path.basename(p) !== '.git',
+  });
+  execFileSync('git', ['init', '-b', 'main', `--object-format=${objectFormat}`, srcDir], { stdio: 'ignore' });
+  execFileSync('git', ['-C', srcDir, 'config', 'user.name', 'Source Fixture']);
+  execFileSync('git', ['-C', srcDir, 'config', 'user.email', 'source@example.com']);
+  execFileSync('git', ['-C', srcDir, 'add', '.']);
+  execFileSync('git', ['-C', srcDir, 'commit', '-m', 'release v0.1.0'], { stdio: 'ignore' });
+  execFileSync('git', ['-C', srcDir, 'tag', 'v0.1.0']);
+  const commitV1 = execFileSync('git', ['-C', srcDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+
+  const pkgPath = path.join(srcDir, 'package.json');
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+  pkg.version = '0.1.1';
+  fs.writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`);
+  fs.appendFileSync(path.join(srcDir, 'core', 'order-priority.mjs'), '\n// v0.1.1 release note\n');
+  execFileSync('git', ['-C', srcDir, 'add', 'package.json', 'core/order-priority.mjs']);
+  execFileSync('git', ['-C', srcDir, 'commit', '-m', 'release v0.1.1'], { stdio: 'ignore' });
+  execFileSync('git', ['-C', srcDir, 'tag', 'v0.1.1']);
+  const commitV2 = execFileSync('git', ['-C', srcDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+
+  return { srcDir, commitV1, commitV2 };
+}
+
+for (const objectFormat of ['sha1', 'sha256']) {
+  test(`cli sync --check enforces complete lockfile inventory, schema, and read-only checks on ${objectFormat}`, (t) => {
+    const tmpBase = makeTempDir(`aiwf-lock-strict-${objectFormat}-`);
+    t.after(() => fs.rmSync(tmpBase, { recursive: true, force: true }));
+
+    const { srcDir, commitV1 } = makePinnedSourceFixture(tmpBase, objectFormat);
+    const repoDir = path.join(tmpBase, 'host');
+    fs.mkdirSync(repoDir, { recursive: true });
+    initGitRepo(repoDir, objectFormat);
+
+    const initRes = runCli(['init', '--cwd', repoDir, '--source', srcDir, '--pin', 'v0.1.0', '--json']);
+    assert.equal(initRes.status, 0, initRes.stderr || initRes.stdout);
+
+    const lockPath = path.join(repoDir, '.collab/ai-workflow.lock.json');
+    const originalLockText = fs.readFileSync(lockPath, 'utf8');
+    const originalLock = JSON.parse(originalLockText);
+    assert.equal(originalLock.pin, 'v0.1.0');
+    assert.equal(originalLock.sourceCommit, commitV1);
+
+    // Intact matching pin passes and writes nothing.
+    const beforeSnap = snapshotTree(repoDir);
+    const okCheck = runCli(['sync', '--cwd', repoDir, '--source', srcDir, '--pin', 'v0.1.0', '--check']);
+    assert.equal(okCheck.status, 0, okCheck.stderr || okCheck.stdout);
+    assert.match(okCheck.stdout, /^SYNC_OK$/m);
+    assert.deepEqual(snapshotTree(repoDir), beforeSnap);
+
+    const writeLock = (mutator) => {
+      const next = structuredClone(originalLock);
+      mutator(next);
+      fs.writeFileSync(lockPath, `${JSON.stringify(next, null, 2)}\n`);
+    };
+    const restoreLock = () => fs.writeFileSync(lockPath, originalLockText);
+
+    // 1. Remove scripts/collab/verify-local-ci.sh and its lock entry.
+    const verifyScriptPath = path.join(repoDir, 'scripts/collab/verify-local-ci.sh');
+    const verifyScriptBuf = fs.readFileSync(verifyScriptPath);
+    fs.unlinkSync(verifyScriptPath);
+    writeLock((l) => { delete l.managedFiles['scripts/collab/verify-local-ci.sh']; });
+    const missingMandRes = runCli(['sync', '--cwd', repoDir, '--source', srcDir, '--pin', 'v0.1.0', '--check', '--json']);
+    assert.equal(missingMandRes.status, 1);
+    const missingMandJson = JSON.parse(missingMandRes.stdout);
+    assert.match(missingMandJson.integrityProblems.join('\n'), /Missing mandatory managed file entry in lockfile: scripts\/collab\/verify-local-ci\.sh/);
+    assert.match(missingMandJson.integrityProblems.join('\n'), /also missing on disk/);
+    assert.equal(missingMandJson.versionMismatches.length, 0);
+    const missingMandDoc = JSON.parse(runCli(['doctor', '--cwd', repoDir, '--json']).stdout);
+    assert.equal(missingMandDoc.checks.find((c) => c.id === 'lockfile.integrity').status, 'fail');
+    fs.writeFileSync(verifyScriptPath, verifyScriptBuf);
+    fs.chmodSync(verifyScriptPath, 0o755);
+    restoreLock();
+
+    // 2. Empty managedFiles map.
+    writeLock((l) => { l.managedFiles = {}; });
+    const emptyMapRes = runCli(['sync', '--cwd', repoDir, '--source', srcDir, '--pin', 'v0.1.0', '--check', '--json']);
+    assert.equal(emptyMapRes.status, 1);
+    assert.match(JSON.parse(emptyMapRes.stdout).schemaProblems.join('\n'), /managedFiles map is empty/);
+    restoreLock();
+
+    // 3. Absent / invalid sha256 digest.
+    writeLock((l) => { delete l.managedFiles['scripts/collab/handshake.sh'].sha256; });
+    const noDigestRes = runCli(['sync', '--cwd', repoDir, '--source', srcDir, '--pin', 'v0.1.0', '--check', '--json']);
+    assert.equal(noDigestRes.status, 1);
+    assert.match(JSON.parse(noDigestRes.stdout).integrityProblems.join('\n'), /Missing or invalid sha256 digest.*scripts\/collab\/handshake\.sh/);
+    writeLock((l) => { l.managedFiles['scripts/collab/handshake.sh'].sha256 = 'A'.repeat(64); });
+    const upperDigestRes = runCli(['sync', '--cwd', repoDir, '--source', srcDir, '--pin', 'v0.1.0', '--check', '--json']);
+    assert.equal(upperDigestRes.status, 1);
+    assert.match(JSON.parse(upperDigestRes.stdout).integrityProblems.join('\n'), /Missing or invalid sha256 digest.*scripts\/collab\/handshake\.sh/);
+    writeLock((l) => { l.managedFiles['scripts/collab/handshake.sh'].sha256 = 'a'.repeat(40); });
+    const shortDigestRes = runCli(['sync', '--cwd', repoDir, '--source', srcDir, '--pin', 'v0.1.0', '--check', '--json']);
+    assert.equal(shortDigestRes.status, 1);
+    assert.match(JSON.parse(shortDigestRes.stdout).integrityProblems.join('\n'), /Missing or invalid sha256 digest.*scripts\/collab\/handshake\.sh/);
+    restoreLock();
+
+    // 4. Malformed executable mode flag.
+    for (const badExec of ['0755', 0o755, null, undefined]) {
+      writeLock((l) => {
+        if (badExec === undefined) delete l.managedFiles['scripts/collab/handshake.sh'].executable;
+        else l.managedFiles['scripts/collab/handshake.sh'].executable = badExec;
+      });
+      const badExecRes = runCli(['sync', '--cwd', repoDir, '--source', srcDir, '--pin', 'v0.1.0', '--check', '--json']);
+      assert.equal(badExecRes.status, 1);
+      assert.match(JSON.parse(badExecRes.stdout).integrityProblems.join('\n'), /Missing or malformed executable flag.*scripts\/collab\/handshake\.sh/);
+    }
+    restoreLock();
+
+    // 5. Unexpected managed entry.
+    writeLock((l) => {
+      l.managedFiles['README.md'] = { sha256: '0'.repeat(64), executable: false };
+    });
+    const unexpectedRes = runCli(['sync', '--cwd', repoDir, '--source', srcDir, '--pin', 'v0.1.0', '--check', '--json']);
+    assert.equal(unexpectedRes.status, 1);
+    assert.match(JSON.parse(unexpectedRes.stdout).integrityProblems.join('\n'), /Unexpected managed file entry in lockfile: README\.md/);
+    restoreLock();
+
+    // 6. Missing non-mandatory skill entry from lockfile.
+    writeLock((l) => { delete l.managedFiles['ops/agent-skills/core/work-orders/SKILL.md']; });
+    const missingSkillRes = runCli(['sync', '--cwd', repoDir, '--source', srcDir, '--pin', 'v0.1.0', '--check', '--json']);
+    assert.equal(missingSkillRes.status, 1);
+    assert.match(JSON.parse(missingSkillRes.stdout).integrityProblems.join('\n'), /Missing expected managed file entry in lockfile: ops\/agent-skills\/core\/work-orders\/SKILL\.md/);
+    restoreLock();
+
+    // 7. Tampered file AND matching tampered lockfile digest rejected against selected source.
+    const orderPrioPath = path.join(repoDir, 'scripts/collab/order-priority.mjs');
+    const origOrderPrio = fs.readFileSync(orderPrioPath);
+    const tamperedBuf = Buffer.concat([origOrderPrio, Buffer.from('\n// tampered\n')]);
+    fs.writeFileSync(orderPrioPath, tamperedBuf);
+    const cryptoHash = execFileSync(process.execPath, [
+      '-e',
+      `const fs=require('fs'),c=require('crypto');process.stdout.write(c.createHash('sha256').update(fs.readFileSync(process.argv[1])).digest('hex'));`,
+      orderPrioPath,
+    ], { encoding: 'utf8' });
+    writeLock((l) => { l.managedFiles['scripts/collab/order-priority.mjs'].sha256 = cryptoHash; });
+    const tamperedLockRes = runCli(['sync', '--cwd', repoDir, '--source', srcDir, '--pin', 'v0.1.0', '--check', '--json']);
+    assert.equal(tamperedLockRes.status, 1);
+    assert.match(JSON.parse(tamperedLockRes.stdout).integrityProblems.join('\n'), /Lockfile digest mismatch against selected source: scripts\/collab\/order-priority\.mjs/);
+    fs.writeFileSync(orderPrioPath, origOrderPrio);
+    restoreLock();
+
+    // 8. Unsafe / non-normalized path, unknown lockfile field, and invalid entry field.
+    writeLock((l) => {
+      l.extraField = true;
+      l.managedFiles['scripts/collab/../collab/handshake.sh'] = { sha256: '0'.repeat(64), executable: true };
+      l.managedFiles['scripts/collab/handshake.sh'].mode = '0755';
+    });
+    const schemaRes = runCli(['sync', '--cwd', repoDir, '--source', srcDir, '--pin', 'v0.1.0', '--check', '--json']);
+    assert.equal(schemaRes.status, 1);
+    const schemaJson = JSON.parse(schemaRes.stdout);
+    assert.match(schemaJson.schemaProblems.join('\n'), /Unexpected lockfile field: extraField/);
+    assert.match(schemaJson.integrityProblems.join('\n'), /Unsafe path in lockfile: scripts\/collab\/\.\.\/collab\/handshake\.sh/);
+    assert.match(schemaJson.integrityProblems.join('\n'), /Unexpected field "mode" in lockfile entry for scripts\/collab\/handshake\.sh/);
+    restoreLock();
+  });
+}
+
+test('cli sync --check distinguishes version/pin mismatches from corruption, preserves user-owned rules, and rejects parent symlinks', (t) => {
+  const tmpBase = makeTempDir('aiwf-lock-versions-');
+  t.after(() => fs.rmSync(tmpBase, { recursive: true, force: true }));
+
+  const { srcDir } = makePinnedSourceFixture(tmpBase, 'sha1');
+  const repoDir = path.join(tmpBase, 'host');
+  fs.mkdirSync(repoDir, { recursive: true });
+  initGitRepo(repoDir, 'sha1');
+
+  assert.equal(runCli(['init', '--cwd', repoDir, '--source', srcDir, '--pin', 'v0.1.0']).status, 0);
+
+  // 1. Modified user-owned rules.md stays outside managed drift checks.
+  const rulesPath = path.join(repoDir, 'ops/agent-skills/core/decision-agent/references/rules.md');
+  const customRules = '# Custom Host Rules\n\nOwner policy override.\n';
+  fs.writeFileSync(rulesPath, customRules);
+  // Without re-syncing mirrors, lockfile must still never report managed drift on rules.md.
+  const unsyncedRulesCheck = runCli(['sync', '--cwd', repoDir, '--source', srcDir, '--pin', 'v0.1.0', '--check', '--json']);
+  assert.equal(unsyncedRulesCheck.status, 1);
+  assert.doesNotMatch(
+    JSON.parse(unsyncedRulesCheck.stdout).integrityProblems.join('\n'),
+    /Content drift detected: ops\/agent-skills\/core\/decision-agent\/references\/rules\.md/,
+  );
+  // After sync, custom rules are preserved and sync --check passes.
+  assert.equal(runCli(['sync', '--cwd', repoDir, '--source', srcDir, '--pin', 'v0.1.0']).status, 0);
+  assert.equal(fs.readFileSync(rulesPath, 'utf8'), customRules);
+  assert.equal(runCli(['sync', '--cwd', repoDir, '--source', srcDir, '--pin', 'v0.1.0', '--check']).status, 0);
+
+  // Injecting user-owned rules.md into managedFiles must fail.
+  const lockPath = path.join(repoDir, '.collab/ai-workflow.lock.json');
+  const lockText = fs.readFileSync(lockPath, 'utf8');
+  const lockWithUserOwned = JSON.parse(lockText);
+  lockWithUserOwned.managedFiles['ops/agent-skills/core/decision-agent/references/rules.md'] = {
+    sha256: '0'.repeat(64),
+    executable: false,
+  };
+  fs.writeFileSync(lockPath, `${JSON.stringify(lockWithUserOwned, null, 2)}\n`);
+  const userOwnedInManaged = runCli(['sync', '--cwd', repoDir, '--source', srcDir, '--pin', 'v0.1.0', '--check', '--json']);
+  assert.equal(userOwnedInManaged.status, 1);
+  assert.match(JSON.parse(userOwnedInManaged.stdout).integrityProblems.join('\n'), /User-owned file must not appear in lockfile managedFiles/);
+  fs.writeFileSync(lockPath, lockText);
+
+  // 2. Different pinned release (v0.1.1 vs locked v0.1.0) reports versionMismatches separately from corruption.
+  const diffPinJsonRes = runCli(['sync', '--cwd', repoDir, '--source', srcDir, '--pin', 'v0.1.1', '--check', '--json']);
+  assert.equal(diffPinJsonRes.status, 1);
+  const diffPinJson = JSON.parse(diffPinJsonRes.stdout);
+  assert.equal(diffPinJson.schemaProblems.length, 0);
+  assert.equal(diffPinJson.integrityProblems.length, 0);
+  assert.match(diffPinJson.versionMismatches.join('\n'), /Version mismatch.*0\.1\.0.*0\.1\.1/);
+  assert.match(diffPinJson.versionMismatches.join('\n'), /Source commit mismatch/);
+  assert.match(diffPinJson.versionMismatches.join('\n'), /Pin mismatch.*v0\.1\.0.*v0\.1\.1/);
+  assert.match(diffPinJson.versionMismatches.join('\n'), /1 changed managed file/);
+
+  const diffPinText = runCli(['sync', '--cwd', repoDir, '--source', srcDir, '--pin', 'v0.1.1', '--check']);
+  assert.equal(diffPinText.status, 1);
+  assert.match(diffPinText.stderr, /^VERSION_MISMATCH:/m);
+  assert.doesNotMatch(diffPinText.stderr, /^DRIFT:/m);
+
+  // Unpinned check against pinned lockfile also flags pin mismatch separately.
+  const unpinnedRes = runCli(['sync', '--cwd', repoDir, '--source', srcDir, '--check', '--json']);
+  assert.equal(unpinnedRes.status, 1);
+  assert.match(JSON.parse(unpinnedRes.stdout).versionMismatches.join('\n'), /Pin mismatch.*v0\.1\.0.*unpinned/);
+
+  // Real disk corruption combined with different pin reports BOTH DRIFT and VERSION_MISMATCH.
+  const hsPath = path.join(repoDir, 'scripts/collab/handshake.sh');
+  const origHs = fs.readFileSync(hsPath);
+  fs.appendFileSync(hsPath, '\n# real corruption\n');
+  const bothRes = runCli(['sync', '--cwd', repoDir, '--source', srcDir, '--pin', 'v0.1.1', '--check']);
+  assert.equal(bothRes.status, 1);
+  assert.match(bothRes.stderr, /^DRIFT: Content drift detected: scripts\/collab\/handshake\.sh$/m);
+  assert.match(bothRes.stderr, /^VERSION_MISMATCH:/m);
+  fs.writeFileSync(hsPath, origHs);
+  fs.chmodSync(hsPath, 0o755);
+
+  // Factory selection mismatch is rejected explicitly.
+  const factoryMismatch = runCli(['sync', '--cwd', repoDir, '--source', srcDir, '--pin', 'v0.1.0', '--with-factories', '--check', '--json']);
+  assert.equal(factoryMismatch.status, 1);
+  assert.match(JSON.parse(factoryMismatch.stdout).integrityProblems.join('\n'), /Factory selection mismatch/);
+
+  // 3. Parent symlink on scripts/collab is rejected by both sync --check and doctor.
+  const scriptsCollabDir = path.join(repoDir, 'scripts/collab');
+  const movedCollabDir = path.join(tmpBase, 'moved-collab');
+  fs.renameSync(scriptsCollabDir, movedCollabDir);
+  fs.symlinkSync(movedCollabDir, scriptsCollabDir, 'dir');
+  const parentLinkSync = runCli(['sync', '--cwd', repoDir, '--source', srcDir, '--pin', 'v0.1.0', '--check', '--json']);
+  assert.equal(parentLinkSync.status, 1);
+  assert.match(JSON.parse(parentLinkSync.stdout).integrityProblems.join('\n'), /parent directory is a symlink.*scripts\/collab/);
+  const parentLinkDoc = JSON.parse(runCli(['doctor', '--cwd', repoDir, '--json']).stdout);
+  assert.equal(parentLinkDoc.checks.find((c) => c.id === 'lockfile.integrity').status, 'fail');
+  fs.unlinkSync(scriptsCollabDir);
+  fs.renameSync(movedCollabDir, scriptsCollabDir);
+
+  // 4. Parent symlink on .collab (containing lockfile) is rejected by both sync --check and doctor.
+  const collabDir = path.join(repoDir, '.collab');
+  const movedDotCollab = path.join(tmpBase, 'moved-dot-collab');
+  fs.renameSync(collabDir, movedDotCollab);
+  fs.symlinkSync(movedDotCollab, collabDir, 'dir');
+  const lockParentLinkSync = runCli(['sync', '--cwd', repoDir, '--source', srcDir, '--pin', 'v0.1.0', '--check', '--json']);
+  assert.equal(lockParentLinkSync.status, 1);
+  assert.match(JSON.parse(lockParentLinkSync.stdout).schemaProblems.join('\n'), /Lockfile path or parent directory is a symlink.*\.collab/);
+  const lockParentLinkDoc = JSON.parse(runCli(['doctor', '--cwd', repoDir, '--json']).stdout);
+  assert.equal(lockParentLinkDoc.checks.find((c) => c.id === 'lockfile.integrity').status, 'fail');
+  fs.unlinkSync(collabDir);
+  fs.renameSync(movedDotCollab, collabDir);
+
+  // Restored layout passes again.
+  assert.equal(runCli(['sync', '--cwd', repoDir, '--source', srcDir, '--pin', 'v0.1.0', '--check']).status, 0);
+});
