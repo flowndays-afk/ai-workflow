@@ -103,6 +103,8 @@ for (const objectFormat of ['sha1', 'sha256']) {
       'scripts/collab/handshake.sh',
       'scripts/collab/verify-local-ci.sh',
       'scripts/collab/config-loader.mjs',
+      'scripts/collab/contracts/index.mjs',
+      'scripts/collab/verification/index.mjs',
       'scripts/collab/sync-agent-skills.mjs',
       'ops/agent-skills/registry.json',
       'ops/agent-skills/core/git-handshake/scripts/handshake.sh',
@@ -582,13 +584,16 @@ test('cli preserves user-owned config, templates, rules.md, and custom domain sk
 });
 
 test('cli sync --pin HEAD records resolved 64-hex commit SHA from ai-workflow repo', (t) => {
-  const repoDir = makeTempDir('aiwf-pin-');
-  t.after(() => fs.rmSync(repoDir, { recursive: true, force: true }));
+  const tmpBase = makeTempDir('aiwf-pin-');
+  t.after(() => fs.rmSync(tmpBase, { recursive: true, force: true }));
+  const { srcDir } = makePinnedSourceFixture(tmpBase, 'sha256');
+  const repoDir = path.join(tmpBase, 'host');
+  fs.mkdirSync(repoDir, { recursive: true });
   initGitRepo(repoDir, 'sha1');
 
-  const syncRes = runCli(['sync', '--cwd', repoDir, '--source', REPO_ROOT, '--pin', 'HEAD', '--json']);
+  const syncRes = runCli(['sync', '--cwd', repoDir, '--source', srcDir, '--pin', 'HEAD', '--json']);
   assert.equal(syncRes.status, 0, syncRes.stderr || syncRes.stdout);
-  const expectedSha = execFileSync('git', ['-C', REPO_ROOT, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  const expectedSha = execFileSync('git', ['-C', srcDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
   const lock = JSON.parse(fs.readFileSync(path.join(repoDir, '.collab/ai-workflow.lock.json'), 'utf8'));
   assert.equal(lock.pin, 'HEAD');
   assert.equal(lock.sourceCommit, expectedSha);
@@ -738,6 +743,20 @@ for (const objectFormat of ['sha1', 'sha256']) {
     fs.writeFileSync(verifyScriptPath, verifyScriptBuf);
     fs.chmodSync(verifyScriptPath, 0o755);
     restoreLock();
+
+    for (const relMod of ['scripts/collab/verification/index.mjs', 'scripts/collab/contracts/index.mjs']) {
+      const modPath = path.join(repoDir, relMod);
+      const modBuf = fs.readFileSync(modPath);
+      fs.unlinkSync(modPath);
+      writeLock((l) => { delete l.managedFiles[relMod]; });
+      const missingModRes = runCli(['sync', '--cwd', repoDir, '--source', srcDir, '--pin', 'v0.1.0', '--check', '--json']);
+      assert.equal(missingModRes.status, 1, relMod);
+      const missingModJson = JSON.parse(missingModRes.stdout);
+      assert.match(missingModJson.integrityProblems.join('\n'), new RegExp(`Missing mandatory managed file entry in lockfile: ${relMod.replaceAll('/', '\\/').replaceAll('.', '\\.')}`));
+      fs.writeFileSync(modPath, modBuf);
+      fs.chmodSync(modPath, 0o644);
+      restoreLock();
+    }
 
     // 2. Empty managedFiles map.
     writeLock((l) => { l.managedFiles = {}; });
@@ -1195,6 +1214,7 @@ test('cli sync --check ignores enclosing GIT_DIR hook env vars for both unpinned
   assert.equal(unpinnedCheck.status, 0, unpinnedCheck.stderr || unpinnedCheck.stdout);
   assert.match(unpinnedCheck.stdout, /^SYNC_OK$/m);
 
+  const { srcDir } = makePinnedSourceFixture(tmpBase, 'sha1');
   const pinnedHost = path.join(tmpBase, 'pinned-host');
   fs.mkdirSync(pinnedHost, { recursive: true });
   initGitRepo(pinnedHost, 'sha1');
@@ -1202,8 +1222,8 @@ test('cli sync --check ignores enclosing GIT_DIR hook env vars for both unpinned
     GIT_DIR: path.join(pinnedHost, '.git'),
     GIT_WORK_TREE: pinnedHost,
   };
-  assert.equal(runCli(['init', '--cwd', pinnedHost, '--source', REPO_ROOT, '--pin', 'HEAD']).status, 0);
-  const pinnedCheck = runCli(['sync', '--cwd', pinnedHost, '--source', REPO_ROOT, '--check'], REPO_ROOT, pinnedHookEnv);
+  assert.equal(runCli(['init', '--cwd', pinnedHost, '--source', srcDir, '--pin', 'HEAD']).status, 0);
+  const pinnedCheck = runCli(['sync', '--cwd', pinnedHost, '--source', srcDir, '--check'], srcDir, pinnedHookEnv);
   assert.equal(pinnedCheck.status, 0, pinnedCheck.stderr || pinnedCheck.stdout);
   assert.match(pinnedCheck.stdout, /^SYNC_OK$/m);
 });
@@ -1556,15 +1576,15 @@ test('cli modules list and doctor verify local layout, legacy v0.1 host compatib
   const localText = runCli(['modules', 'list', '--cwd', REPO_ROOT]);
   assert.equal(localText.status, 0, localText.stderr || localText.stdout);
   assert.match(localText.stdout, /Layout: local \(packages\/registry\/manifest\.json\)/);
-  assert.match(localText.stdout, /Load order: contracts -> registry/);
-  assert.match(localText.stdout, /MODULES_OK \(2 module\(s\), local layout\)/);
+  assert.match(localText.stdout, /Load order: contracts -> registry -> verification/);
+  assert.match(localText.stdout, /MODULES_OK \(3 module\(s\), local layout\)/);
 
   const localJson = runCli(['modules', 'list', '--cwd', REPO_ROOT, '--layout', 'local', '--json']);
   assert.equal(localJson.status, 0, localJson.stderr || localJson.stdout);
   const parsedLocal = JSON.parse(localJson.stdout);
   assert.equal(parsedLocal.ok, true);
   assert.equal(parsedLocal.layout, 'local');
-  assert.deepEqual(parsedLocal.loadOrder, ['contracts', 'registry']);
+  assert.deepEqual(parsedLocal.loadOrder, ['contracts', 'registry', 'verification']);
 
   // 2. Help output documents modules list; unknown subcommands and unsafe --manifest fail closed.
   const helpRes = runCli(['--help']);

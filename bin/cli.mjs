@@ -63,6 +63,11 @@ const COMPANION_MJS_SCRIPTS = Object.freeze([
   'order-dashboard.mjs',
 ]);
 
+const COMPANION_PACKAGE_FILES = Object.freeze([
+  ['packages/contracts/index.mjs', 'contracts/index.mjs'],
+  ['packages/verification/index.mjs', 'verification/index.mjs'],
+]);
+
 const TEMPLATE_FILES = Object.freeze([
   ['templates/AGENTS.md', 'AGENTS.md'],
   ['templates/CLAUDE.md', 'CLAUDE.md'],
@@ -396,6 +401,7 @@ function getMandatoryManagedPaths({ sourceRoot, includeFactories }) {
     SCHEMA_RELPATH,
     ...COMPANION_SHELL_SCRIPTS.map((name) => `${SCRIPTS_DIR_RELPATH}/${name}`),
     ...COMPANION_MJS_SCRIPTS.map((name) => `${SCRIPTS_DIR_RELPATH}/${name}`),
+    ...COMPANION_PACKAGE_FILES.map(([, dest]) => `${SCRIPTS_DIR_RELPATH}/${dest}`),
     `${sourceRoot}/core/git-handshake/scripts/handshake.sh`,
     `${sourceRoot}/core/git-handshake/scripts/config-loader.mjs`,
   ];
@@ -930,6 +936,11 @@ function buildManagedPlan({ sourceDir, sourceRoot, includeFactories }) {
     const src = path.join(sourceDir, 'core', name);
     if (!fs.existsSync(src)) throw new Error(`Missing core module in source: core/${name}`);
     add(`${SCRIPTS_DIR_RELPATH}/${name}`, src, false);
+  }
+  for (const [srcRel, destRel] of COMPANION_PACKAGE_FILES) {
+    const src = path.join(sourceDir, srcRel);
+    if (!fs.existsSync(src)) throw new Error(`Missing package module in source: ${srcRel}`);
+    add(`${SCRIPTS_DIR_RELPATH}/${destRel}`, src, false);
   }
 
   // Canonical handshake + loader inside git-handshake skill mirror so both
