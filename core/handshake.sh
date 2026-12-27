@@ -3790,6 +3790,8 @@ run_local_ci_verify() {
   REPO_ROOT=$(git rev-parse --show-toplevel)
 
   VERIFY_SCRIPT=""
+  VERIFY_LOADER_DIR=""
+  VERIFY_LOADER=""
   TRY_WORKTREE=""
   MERGE_ERR=""
   VERIFY_HOME=""
@@ -3802,6 +3804,11 @@ run_local_ci_verify() {
     if [ -n "$VERIFY_SCRIPT" ]; then
       rm -f "$VERIFY_SCRIPT" >/dev/null 2>&1 || true
       VERIFY_SCRIPT=""
+    fi
+    if [ -n "$VERIFY_LOADER_DIR" ]; then
+      rm -rf "$VERIFY_LOADER_DIR" >/dev/null 2>&1 || true
+      VERIFY_LOADER_DIR=""
+      VERIFY_LOADER=""
     fi
     if [ -n "$MERGE_ERR" ]; then
       rm -f "$MERGE_ERR" >/dev/null 2>&1 || true
@@ -3817,21 +3824,55 @@ run_local_ci_verify() {
   trap 'cleanup_local_ci; hs_cleanup_loader; trap - TERM; exit 143' TERM
   trap 'cleanup_local_ci; hs_cleanup_loader; trap - HUP; exit 129' HUP
 
+  # Security invariant: NEVER trust caller-supplied HS_CONFIG_LOADER or candidate config-loader.mjs.
+  VERIFY_LOADER_DIR=$(mktemp -d "${TMPDIR:-/tmp}/local-ci-loader.XXXXXX") || {
+    echo '=== MERGE_BLOCKED: cannot create temp loader dir ===' >&2
+    exit 1
+  }
+  chmod 700 "$VERIFY_LOADER_DIR"
+  VERIFY_LOADER="$VERIFY_LOADER_DIR/config-loader.mjs"
+  if ! hs_extract_trusted_file "$BASE_SHA" "$VERIFY_LOADER" \
+      core/config-loader.mjs scripts/collab/config-loader.mjs .agents/skills/git-handshake/scripts/config-loader.mjs >/dev/null; then
+    echo "=== MERGE_BLOCKED: trusted config-loader.mjs unavailable on origin/$_lci_base ===" >&2
+    exit 1
+  fi
+  chmod 600 "$VERIFY_LOADER"
+  command -v node >/dev/null 2>&1 || {
+    echo '=== MERGE_BLOCKED: node is required to evaluate policy config ===' >&2
+    exit 1
+  }
+
   VERIFY_SCRIPT=$(mktemp "${TMPDIR:-/tmp}/verify-local-ci.XXXXXX") || {
     echo '=== MERGE_BLOCKED: cannot create temp verify script ===' >&2
     exit 1
   }
   # Security invariant: NEVER execute the candidate branch's copy of verify-local-ci.sh.
-  hs_ensure_loader
   _lci_gate_cmd=""
+  _lci_build_cmd=""
   if ! hs_extract_trusted_file "$BASE_SHA" "$VERIFY_SCRIPT" scripts/collab/verify-local-ci.sh scripts/verify-local-ci.sh core/verify-local-ci.sh >/dev/null; then
-    _lci_gate_cmd=$(env -u NODE_OPTIONS -u NODE_PATH node "$_HS_LOADER" --git-ref "$BASE_SHA" get ci.localGateCommand 2>/dev/null || true)
+    if ! _lci_gate_cmd=$(env -u NODE_OPTIONS -u NODE_PATH node "$VERIFY_LOADER" --git-ref "$BASE_SHA" get ci.localGateCommand); then
+      echo "=== MERGE_BLOCKED: unable to read ci.localGateCommand from origin/$_lci_base ===" >&2
+      exit 1
+    fi
     if [ -z "$_lci_gate_cmd" ]; then
       echo "=== MERGE_BLOCKED: trusted verify-local-ci.sh and ci.localGateCommand unavailable on origin/$_lci_base ===" >&2
       exit 1
     fi
+    if ! _lci_build_cmd=$(env -u NODE_OPTIONS -u NODE_PATH node "$VERIFY_LOADER" --git-ref "$BASE_SHA" get ci.buildCommand); then
+      echo "=== MERGE_BLOCKED: unable to read ci.buildCommand from origin/$_lci_base ===" >&2
+      exit 1
+    fi
     # Write safe wrapper without interpolating arbitrary command text into sh source.
-    printf '#!/bin/sh\nset -eu\numask 077\nunset HS_AGENT HS_ROLE HS_CLAIM HS_CI_MODE HS_CHECK_KIND HS_PHASE HS_CANDIDATE_BRANCH WORK_ORDER_BRANCH PLAN_ID_BRANCH\nexec sh -c "${HS_LOCAL_GATE_CMD:?}"\n' >"$VERIFY_SCRIPT"
+    # Fallback always runs ci.buildCommand (when configured) with no docs-only skip optimization.
+    printf '%s\n' \
+      '#!/bin/sh' \
+      'set -eu' \
+      'umask 077' \
+      '_gate="${HS_LOCAL_GATE_CMD:?}"' \
+      '_build="${HS_LOCAL_BUILD_CMD:-}"' \
+      'unset HS_AGENT HS_ROLE HS_CLAIM HS_CI_MODE HS_CHECK_KIND HS_PHASE HS_CANDIDATE_BRANCH HS_LOCAL_GATE_CMD HS_LOCAL_BUILD_CMD WORK_ORDER_BRANCH PLAN_ID_BRANCH' \
+      'sh -c "$_gate"' \
+      'if [ -n "$_build" ]; then sh -c "$_build"; fi' >"$VERIFY_SCRIPT"
   fi
   chmod 700 "$VERIFY_SCRIPT"
 
@@ -3864,8 +3905,8 @@ run_local_ci_verify() {
     fi
     exit 1
   fi
-  _lci_lockfile=$(env -u NODE_OPTIONS -u NODE_PATH node "$_HS_LOADER" --git-ref "$BASE_SHA" get ci.lockfilePath 2>/dev/null || true)
-  _lci_inst_lock=$(env -u NODE_OPTIONS -u NODE_PATH node "$_HS_LOADER" --git-ref "$BASE_SHA" get ci.installedLockfilePath 2>/dev/null || true)
+  _lci_lockfile=$(env -u NODE_OPTIONS -u NODE_PATH node "$VERIFY_LOADER" --git-ref "$BASE_SHA" get ci.lockfilePath 2>/dev/null || true)
+  _lci_inst_lock=$(env -u NODE_OPTIONS -u NODE_PATH node "$VERIFY_LOADER" --git-ref "$BASE_SHA" get ci.installedLockfilePath 2>/dev/null || true)
   if [ -n "$_lci_lockfile" ]; then
     _lci_dep_files="$_lci_lockfile"
     if [ "$_lci_lockfile" = "package-lock.json" ]; then
@@ -3964,9 +4005,10 @@ run_local_ci_verify() {
     USER="${USER:-}" \
     LOGNAME="${LOGNAME:-}" \
     HS_TEST_ALL="${HS_TEST_ALL:-0}" \
-    HS_CONFIG_LOADER="$_HS_LOADER" \
+    HS_CONFIG_LOADER="$VERIFY_LOADER" \
     HS_CONFIG_REF="$BASE_SHA" \
     HS_LOCAL_GATE_CMD="$_lci_gate_cmd" \
+    HS_LOCAL_BUILD_CMD="$_lci_build_cmd" \
     HS_CANDIDATE_BRANCH="$_lci_branch" \
     sh "$VERIFY_SCRIPT"); then
     echo '=== MERGE_BLOCKED_CI: local full verification failed ===' >&2

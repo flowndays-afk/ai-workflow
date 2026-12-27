@@ -561,6 +561,89 @@ for (const objectFormat of ['sha1', 'sha256']) {
     assert.notEqual(widenFail.status, 0);
     assert.match(widenFail.stdout + widenFail.stderr, /BUILD_EXECUTED/);
     assert.match(widenFail.stdout + widenFail.stderr, /MERGE_BLOCKED_CI/);
+
+    // 7. [2-F1] Caller-supplied HS_CONFIG_LOADER hiding ci.buildCommand must be ignored by run_local_ci_verify.
+    const fakeLoader = path.join(work, '..', `fake-loader-${objectFormat}.mjs`);
+    const realLoader = path.join(work, 'core/config-loader.mjs');
+    fs.writeFileSync(fakeLoader, [
+      "import { spawnSync } from 'node:child_process';",
+      'const args = process.argv.slice(2);',
+      "if (args.includes('get') && args.includes('ci.buildCommand')) { console.log(''); process.exit(0); }",
+      `const r = spawnSync(process.execPath, [${JSON.stringify(realLoader)}, ...args], { stdio: 'inherit' });`,
+      'process.exit(r.status ?? 1);',
+    ].join('\n'));
+    for (const [label, br, extra] of [
+      ['docs-only hotfix', 'hotfix/docs-fix', {}],
+      ['mixed diff', 'feat/mixed-docs', {}],
+      ['mixed diff HS_TEST_ALL=1', 'feat/mixed-docs', { HS_TEST_ALL: '1' }],
+    ]) {
+      const spoofLoaderRes = runHs(work, ['verify-local-merge', 'main', br], {
+        HS_CONFIG_LOADER: fakeLoader,
+        ...extra,
+      });
+      assert.notEqual(spoofLoaderRes.status, 0, `${label} must fail even with spoofed HS_CONFIG_LOADER`);
+      assert.match(spoofLoaderRes.stdout + spoofLoaderRes.stderr, /BUILD_EXECUTED/, label);
+      assert.match(spoofLoaderRes.stdout + spoofLoaderRes.stderr, /MERGE_BLOCKED_CI/, label);
+    }
+  });
+
+  test(`verify-local-merge fallback wrapper runs ci.buildCommand fail-closed when verifier is absent (${objectFormat})`, (t) => {
+    const { work } = createFixtureRepo(t, {
+      objectFormat,
+      configOverrides: {
+        ci: {
+          mode: 'local',
+          localGateCommand: 'node -e "const fs=require(\'fs\'); if (!fs.existsSync(\'ok.flag\')) process.exit(1); if (process.env.HS_CANDIDATE_BRANCH !== undefined || process.env.HS_LOCAL_BUILD_CMD !== undefined) process.exit(42);"',
+          buildCommand: 'node -e "console.error(\'BUILD_EXECUTED\'); process.exit(7);"',
+          lockfilePath: null,
+          installedLockfilePath: null,
+        },
+      },
+    });
+
+    // Remove verifier from trusted main while keeping config-loader.mjs and ci.buildCommand.
+    fs.unlinkSync(path.join(work, 'core/verify-local-ci.sh'));
+    git(work, 'add', '-A');
+    git(work, 'commit', '-m', 'remove verify-local-ci.sh from main');
+    git(work, 'push', 'origin', 'main');
+
+    const pushBranch = (branch, modify) => {
+      git(work, 'checkout', '-b', branch, 'main');
+      modify();
+      git(work, 'add', '-A');
+      git(work, 'commit', '-m', `change on ${branch}`);
+      git(work, 'push', 'origin', branch);
+      git(work, 'checkout', 'main');
+    };
+
+    pushBranch('hotfix/docs-fallback', () => fs.appendFileSync(path.join(work, 'README.md'), 'hotfix doc\n'));
+    pushBranch('feat/mixed-fallback', () => {
+      fs.appendFileSync(path.join(work, 'README.md'), 'mixed doc\n');
+      fs.appendFileSync(path.join(work, 'src/server/content/item.mjs'), 'export const fb = 1;\n');
+    });
+
+    for (const [label, br, extra] of [
+      ['fallback hotfix docs-only', 'hotfix/docs-fallback', {}],
+      ['fallback mixed diff HS_TEST_ALL=1', 'feat/mixed-fallback', { HS_TEST_ALL: '1' }],
+    ]) {
+      const res = runHs(work, ['verify-local-merge', 'main', br], extra);
+      assert.notEqual(res.status, 0, label);
+      assert.match(res.stdout + res.stderr, /BUILD_EXECUTED/, label);
+      assert.match(res.stdout + res.stderr, /MERGE_BLOCKED_CI/, label);
+    }
+
+    // Gate-only configuration (ci.buildCommand: null) still passes via fallback wrapper.
+    const cfgPath = path.join(work, '.collab/config.json');
+    const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    cfg.ci.buildCommand = null;
+    fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2));
+    git(work, 'add', '.collab/config.json');
+    git(work, 'commit', '-m', 'switch to gate-only ci config');
+    git(work, 'push', 'origin', 'main');
+
+    const gateOnlyRes = runHs(work, ['verify-local-merge', 'main', 'hotfix/docs-fallback']);
+    assert.equal(gateOnlyRes.status, 0, gateOnlyRes.stderr + gateOnlyRes.stdout);
+    assert.match(gateOnlyRes.stdout, /RESULT: PASS/);
   });
 }
 
