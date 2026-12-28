@@ -3682,44 +3682,17 @@ EOF
     if [ "$_sc_rc" -eq 1 ]; then
       rm -rf "$_sc_dir"
       exit 1
-    elif [ "$_sc_rc" -eq 0 ]; then
-      _pass_meta=$(git log -1 --format=%B "$_pass_sha" | env -u NODE_OPTIONS -u NODE_PATH -u HS_SIGNAL_CODEC node "$_sc_dir/handshake/index.mjs" parse-pass --agents "$HS_ALLOWED_AGENTS_RE" --format shell) || {
-        rm -rf "$_sc_dir"
-        echo '=== MERGE_BLOCKED: [REVIEW:PASS] missing or invalid READY/BASE/REVIEWER binding ==='
-        exit 1
-      }
+    elif [ "$_sc_rc" -eq 2 ]; then
       rm -rf "$_sc_dir"
-    else
-      rm -rf "$_sc_dir"
-      _pass_meta=$(git log -1 --format=%B "$_pass_sha" | awk -v agents_re="$HS_ALLOWED_AGENTS_RE" '
-        {
-          line=$0; sub(/\r$/, "", line)
-          if (line ~ /^READY:/) {
-            rc++
-            val=line; sub(/^READY: /, "", val); sub(/[[:space:]]+$/, "", val)
-            if (line !~ /^READY: / || val !~ /^[0-9a-f]+$/ || (length(val)!=40 && length(val)!=64)) bad=1
-            else { ready=val }
-          }
-          if (line ~ /^BASE:/) {
-            bc++
-            val=line; sub(/^BASE: /, "", val); sub(/[[:space:]]+$/, "", val)
-            if (line !~ /^BASE: / || val !~ /^[0-9a-f]+$/ || (length(val)!=40 && length(val)!=64)) bad=1
-            else { base=val }
-          }
-          if (line ~ /^REVIEWER:/) {
-            vc++
-            if (line !~ ("^REVIEWER: (" agents_re ")[[:space:]]*$")) bad=1
-            else { rev=line; sub(/^REVIEWER: /, "", rev); sub(/[[:space:]]+$/, "", rev) }
-          }
-        }
-        END {
-          if (bad || rc!=1 || bc!=1 || vc!=1) exit 1
-          print ready " " base " " rev
-        }') || {
-        echo '=== MERGE_BLOCKED: [REVIEW:PASS] missing or invalid READY/BASE/REVIEWER binding ==='
-        exit 1
-      }
+      echo "=== MERGE_BLOCKED: trusted handshake signal codec unavailable on origin/$_gom_base ==="
+      exit 1
     fi
+    _pass_meta=$(git log -1 --format=%B "$_pass_sha" | env -u NODE_OPTIONS -u NODE_PATH -u HS_SIGNAL_CODEC node "$_sc_dir/handshake/index.mjs" parse-pass --agents-re "$HS_ALLOWED_AGENTS_RE" --format shell) || {
+      rm -rf "$_sc_dir"
+      echo '=== MERGE_BLOCKED: [REVIEW:PASS] missing or invalid READY/BASE/REVIEWER binding ==='
+      exit 1
+    }
+    rm -rf "$_sc_dir"
     set -- $_pass_meta
     _ready_sha="$1"; _review_base="$2"; _review_agent="$3"
     [ "$_review_agent" = "$_r_agent" ] || {
@@ -7491,21 +7464,17 @@ case "$CMD" in
       if [ "$_mp_sc_rc" -eq 1 ]; then
         rm -rf "$_mp_sc_dir"
         exit 1
-      elif [ "$_mp_sc_rc" -eq 0 ]; then
-        git log -1 --format=%B "$REVIEW_VERDICT_SHA" | env -u NODE_OPTIONS -u NODE_PATH -u HS_SIGNAL_CODEC node "$_mp_sc_dir/handshake/index.mjs" parse-directives --require-squash --require-deploy-no --format shell >/dev/null || {
-          rm -rf "$_mp_sc_dir"
-          echo '=== MERGE_BLOCKED: require MERGE: squash and DEPLOY: NO ==='
-          exit 1
-        }
+      elif [ "$_mp_sc_rc" -eq 2 ]; then
         rm -rf "$_mp_sc_dir"
-      else
-        rm -rf "$_mp_sc_dir"
-        git log -1 --format=%B "$REVIEW_VERDICT_SHA" | awk '
-          /^MERGE:/ { m++; if ($0 !~ /^MERGE: squash[[:space:]]*$/) bad=1 }
-          /^DEPLOY:/ { d++; if ($0 !~ /^DEPLOY: NO[[:space:]]*$/) bad=1 }
-          END { exit (bad || m!=1 || d!=1) }
-        ' || { echo '=== MERGE_BLOCKED: require MERGE: squash and DEPLOY: NO ==='; exit 1; }
+        echo "=== MERGE_BLOCKED: trusted handshake signal codec unavailable on origin/$BASE ==="
+        exit 1
       fi
+      git log -1 --format=%B "$REVIEW_VERDICT_SHA" | env -u NODE_OPTIONS -u NODE_PATH -u HS_SIGNAL_CODEC node "$_mp_sc_dir/handshake/index.mjs" parse-directives --require-squash --require-deploy-no --format shell >/dev/null || {
+        rm -rf "$_mp_sc_dir"
+        echo '=== MERGE_BLOCKED: require MERGE: squash and DEPLOY: NO ==='
+        exit 1
+      }
+      rm -rf "$_mp_sc_dir"
     fi
 
     # Pin a single same-repo main PR and check it again after CI.

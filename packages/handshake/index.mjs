@@ -37,9 +37,11 @@ const SHA1_OID_RE = /^[0-9a-f]{40}$/;
 const OID_RE = /^(?:[0-9a-f]{64}|[0-9a-f]{40})$/;
 const ACTOR_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const POSITIVE_INT_RE = /^[1-9][0-9]*$/;
-const NOISE_SUBJECT_RE = /^\[(HEARTBEAT|PING)(?::|\])/;
+const NOISE_SUBJECT_RE = /^\[(?:HEARTBEAT|PING|SYNC:(?:HEARTBEAT|PING))(?::|\])/;
+const PROTOCOL_NAMESPACE_RE = /^\[(?:BUILD|REVIEW|SYNC|STACK):/;
+const STACK_SYNC_RE = /^\[STACK:SYNC\](?:[ \t]+(.*))?$/;
 const SUBJECT_TAG_RE = /^\[([A-Z]+(?::[A-Z0-9_]+)*)\](?:[ \t]+(.*))?$/;
-const FENCE_LINE_RE = /^[ \t]*(`{3,}|~{3,})/;
+const FENCE_LINE_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
 const PROTOCOL_KEY_RE = /^(READY|BASE|REVIEWER|MERGE|DEPLOY|MINOR_FIX_ALLOWED|STACK_BASE|SELF_REVIEW|LENSES):/;
 const CORE_DIRECTIVE_SPOOF_RE = /^[ \t>]*(READY|BASE|REVIEWER|MERGE|DEPLOY):/;
 const CORE_HEADER_KEYS = Object.freeze(['READY', 'BASE', 'REVIEWER', 'MERGE', 'DEPLOY']);
@@ -90,24 +92,50 @@ function isSafeRelativePath(rel) {
   return parts.every((seg) => seg.length > 0 && seg !== '.' && seg !== '..' && !/[\r\n]/.test(seg));
 }
 
-function normalizeAllowedAgents(allowedAgents) {
+function splitEscapedAlternation(raw) {
+  const tokens = [];
+  let cur = '';
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (ch === '\\') {
+      if (i + 1 >= raw.length) {
+        fail('INVALID_FORMAT', 'Trailing backslash in allowedAgents regex', 'allowedAgents');
+      }
+      cur += raw[i + 1];
+      i += 1;
+    } else if (ch === '|') {
+      tokens.push(cur);
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  tokens.push(cur);
+  return tokens;
+}
+
+function normalizeAllowedAgents(allowedAgents, { regexEscaped = false } = {}) {
   if (allowedAgents === undefined || allowedAgents === null) return null;
   let items;
   if (typeof allowedAgents === 'string') {
     const trimmed = allowedAgents.trim();
     if (!trimmed) return null;
-    items = trimmed.split(/[|,]/).map((s) => s.trim()).filter(Boolean);
+    if (regexEscaped) {
+      items = splitEscapedAlternation(trimmed).map((s) => s.trim()).filter(Boolean);
+    } else {
+      items = trimmed.split(/[|,]/).map((s) => s.trim()).filter(Boolean);
+    }
   } else if (Array.isArray(allowedAgents) || allowedAgents instanceof Set) {
     items = Array.from(allowedAgents, (s) => (typeof s === 'string' ? s.trim() : '')).filter(Boolean);
   } else {
-    fail('INVALID_TYPE', 'allowedAgents must be a string, array, or Set of actor IDs', 'allowedAgents');
+    fail('INVALID_TYPE', 'allowedAgents must be a string, array, or Set of agent names', 'allowedAgents');
   }
   if (items.length === 0) {
     fail('INVALID_FORMAT', 'allowedAgents must not be empty', 'allowedAgents');
   }
   const set = new Set();
   for (const agent of items) {
-    if (!ACTOR_RE.test(agent)) {
+    if (!agent || /[\r\n\0]/.test(agent) || CONTROL_CHAR_RE.test(agent)) {
       fail('INVALID_FORMAT', `Invalid allowed agent identifier "${agent}"`, 'allowedAgents');
     }
     set.add(agent);
@@ -318,7 +346,9 @@ export function parseSignalHeaders(body = '', options = {}) {
   if (!isPlainObject(options)) {
     fail('INVALID_TYPE', 'options must be a plain object', 'options');
   }
-  const allowedAgents = normalizeAllowedAgents(options.allowedAgents);
+  const allowedAgents = normalizeAllowedAgents(options.allowedAgents, {
+    regexEscaped: options.allowedAgentsRegexEscaped === true,
+  });
   let objectFormat = options.expectedObjectFormat ?? null;
   if (objectFormat !== null && objectFormat !== 'sha1' && objectFormat !== 'sha256') {
     fail('INVALID_FORMAT', `Invalid expectedObjectFormat "${objectFormat}"`, 'expectedObjectFormat');
@@ -337,26 +367,33 @@ export function parseSignalHeaders(body = '', options = {}) {
   let selfReview = null;
   let lenses = null;
 
-  let activeFence = null;
+  let activeFence = '';
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
     const fenceMatch = line.match(FENCE_LINE_RE);
-    if (fenceMatch) {
-      const marker = fenceMatch[1];
-      if (!activeFence) {
-        activeFence = { char: marker[0], len: marker.length };
-      } else if (marker[0] === activeFence.char && marker.length >= activeFence.len) {
-        activeFence = null;
+    if (activeFence) {
+      if (fenceMatch && fenceMatch[1].startsWith(activeFence) && !fenceMatch[2].trim()) {
+        activeFence = '';
+        continue;
+      }
+      const fencedCoreMatch = line.match(PROTOCOL_KEY_RE);
+      if (fencedCoreMatch && CORE_HEADER_KEYS.includes(fencedCoreMatch[1])) {
+        fail('FORGED_MARKER', `Protocol header ${fencedCoreMatch[1]}: is forbidden inside a fenced code block (line ${i + 1})`, fencedCoreMatch[1]);
       }
       continue;
+    }
+    if (fenceMatch) {
+      const isBacktick = fenceMatch[1][0] === '`';
+      // Per CommonMark, a backtick info string cannot contain backticks (inline code line).
+      if (!(isBacktick && fenceMatch[2].includes('`'))) {
+        activeFence = fenceMatch[1];
+        continue;
+      }
     }
 
     const coreMatch = line.match(PROTOCOL_KEY_RE);
     if (coreMatch) {
       const key = coreMatch[1];
-      if (activeFence && CORE_HEADER_KEYS.includes(key)) {
-        fail('FORGED_MARKER', `Protocol header ${key}: is forbidden inside a fenced code block (line ${i + 1})`, key);
-      }
       counts[key] = (counts[key] ?? 0) + 1;
       if (counts[key] > 1) {
         fail('DUPLICATE_HEADER', `Duplicate ${key}: header in commit body`, key);
@@ -379,11 +416,12 @@ export function parseSignalHeaders(body = '', options = {}) {
           fail('INVALID_FORMAT', 'REVIEWER header must use single-space separator "REVIEWER: <agent>"', 'REVIEWER');
         }
         const value = line.slice('REVIEWER: '.length).replace(/[ \t]+$/, '');
-        if (!ACTOR_RE.test(value)) {
+        if (allowedAgents) {
+          if (!allowedAgents.has(value)) {
+            fail('INVALID_STATUS', `REVIEWER "${value}" is not in allowedAgents`, 'REVIEWER');
+          }
+        } else if (!ACTOR_RE.test(value)) {
           fail('INVALID_FORMAT', `REVIEWER header contains invalid actor "${value}"`, 'REVIEWER');
-        }
-        if (allowedAgents && !allowedAgents.has(value)) {
-          fail('INVALID_STATUS', `REVIEWER "${value}" is not in allowedAgents`, 'REVIEWER');
         }
         reviewerAgent = value;
       } else if (key === 'MERGE') {
@@ -507,12 +545,13 @@ export function decodeSignalCommit(commit, options = {}) {
   const body = commit.body === undefined || commit.body === null ? '' : commit.body;
   const headers = parseSignalHeaders(body, {
     allowedAgents: options.allowedAgents ?? null,
+    allowedAgentsRegexEscaped: options.allowedAgentsRegexEscaped === true,
     expectedObjectFormat: fmt,
     rejectSpoofedCoreMarkers: true,
   });
 
-  // Prevent Builders from forging review-authority headers on BUILD:* commits.
-  if (parsedSubject.kind === 'READY' || parsedSubject.kind === 'ABORT') {
+  // Prevent Builders from forging review-authority headers on BUILD:* and SYNC:*:BUILDER commits ([10-F3]).
+  if (parsedSubject.kind === 'READY' || parsedSubject.kind === 'ABORT' || parsedSubject.kind === 'SYNC_BUILDER') {
     if (headers.readySha !== null) {
       fail('FORGED_MARKER', `${parsedSubject.tag} commit must not contain a READY: header`, 'READY');
     }
@@ -540,13 +579,29 @@ export function decodeSignalCommit(commit, options = {}) {
     );
   }
 
+  // [10-F3]: MINOR_FIX carrying reviewer bindings requires a verified direct parent PASS with identical values.
+  const parentPass = options.parentPass ?? null;
+  if (parsedSubject.kind === 'MINOR_FIX' && headers.corePresentCount > 0) {
+    if (!parentPass || !isPlainObject(parentPass) || !isPlainObject(parentPass.signal) || parentPass.signal.kind !== 'PASS') {
+      fail('FORGED_MARKER', 'BUILD:MINOR_FIX cannot carry reviewer bindings without a direct parent REVIEW:PASS', 'READY');
+    }
+    if (parentPass.signal.objectFormat !== fmt) {
+      fail('INVALID_BINDING', 'BUILD:MINOR_FIX and parent REVIEW:PASS use different Git object formats', 'commitSha');
+    }
+    for (const [headerKey, field] of HEADER_FIELD_KEYS) {
+      if (headers[field] !== parentPass.signal[field]) {
+        fail('INVALID_BINDING', `BUILD:MINOR_FIX ${headerKey} contradicts parent REVIEW:PASS`, headerKey);
+      }
+    }
+  }
+
   // Optional caller expectations for binding/staleness enforcement.
   if (parsedSubject.kind === 'PASS') {
     assertExpectedOid(headers.readySha, options.expectedReadySha, 'expectedReadySha', fmt);
     assertExpectedOid(headers.baseSha, options.expectedBaseSha, 'expectedBaseSha', fmt);
     if (options.expectedReviewer !== undefined && options.expectedReviewer !== null) {
-      if (typeof options.expectedReviewer !== 'string' || !ACTOR_RE.test(options.expectedReviewer)) {
-        fail('INVALID_FORMAT', 'expectedReviewer must be a lowercase actor identifier', 'expectedReviewer');
+      if (typeof options.expectedReviewer !== 'string' || !options.expectedReviewer.trim() || /[\r\n\0]/.test(options.expectedReviewer)) {
+        fail('INVALID_FORMAT', 'expectedReviewer must be a non-empty agent identifier', 'expectedReviewer');
       }
       if (headers.reviewerAgent !== options.expectedReviewer) {
         fail(
@@ -620,19 +675,45 @@ export function decodeSignalCommit(commit, options = {}) {
       stackBase: headers.stackBase,
       selfReview: headers.selfReview,
       lenses: headers.lenses,
-      passBindingValid: parsedSubject.kind === 'PASS' ? true : headers.passBindingValid,
+      passBindingValid: parsedSubject.kind === 'PASS',
       headersPresent: headers.corePresentCount > 0,
       minimal: (parsedSubject.kind === 'FIX' || parsedSubject.kind === 'MINOR_FIX') && headers.corePresentCount === 0,
     }),
   });
 }
 
+function parseStackSyncSubject(subject) {
+  if (/[\r\n\0]/.test(subject) || CONTROL_CHAR_RE.test(subject)) {
+    fail('INVALID_FORMAT', 'subject must be a single line without CR, LF, NUL, or control characters', 'subject');
+  }
+  const m = subject.match(STACK_SYNC_RE);
+  if (!m) {
+    fail('INVALID_STATUS', `Unsupported STACK protocol tag: "${subject}"`, 'tag');
+  }
+  const summary = (m[1] ?? '').trim() || 'STACK:SYNC';
+  return Object.freeze({
+    tag: 'STACK:SYNC',
+    kind: 'STACK_SYNC',
+    rawSubject: subject,
+    summary,
+    passBindingValid: false,
+    headersPresent: false,
+    minimal: false,
+    authorizesMerge: false,
+  });
+}
+
 /**
- * Inspect branch commits (newest first), skipping [HEARTBEAT] / [PING] noise,
- * and decode the latest meaningful protocol signal.
+ * Inspect branch commits (newest first), skipping liveness noise (`[HEARTBEAT]`, `[PING]`,
+ * `[SYNC:HEARTBEAT*]`, `[SYNC:PING*]`) and non-protocol commits (including ordinary bracketed
+ * subjects such as `[docs] tidy`), and decode the latest meaningful protocol signal.
+ * - `[STACK:SYNC]` stops traversal and returns `{ signal: null, meta: { kind: 'STACK_SYNC', authorizesMerge: false, ... } }`
+ *   so it is never confused with a fresh `[REVIEW:PASS]`.
  * - `[BUILD:MINOR_FIX]` stacked directly on `[REVIEW:PASS]` stays `kind: 'MINOR_FIX'` (never `'PASS'`),
- *   validates the parent `[REVIEW:PASS]` and inherits its 5 bindings into `signal` (also recorded on `meta.parentPass`).
- * - Standalone `[BUILD:MINOR_FIX]` (without parent `[REVIEW:PASS]`) is accepted per Option B when its 5 bindings are absent.
+ *   validates the parent `[REVIEW:PASS]`, and inherits its 5 bindings (with `passBindingValid: false`,
+ *   `meta.inheritedFromPass: true`, and `meta.parentPass`).
+ * - Standalone bare `[BUILD:MINOR_FIX]` (without parent `[REVIEW:PASS]` and with 0 of 5 bindings) is accepted per Option B.
+ * - `[BUILD:MINOR_FIX]` carrying bindings without a direct parent `[REVIEW:PASS]` fails closed with `FORGED_MARKER`.
  * @param {Array<{ sha: string; subject: string; body?: string; committedAt?: string; parents?: string[] }>} commits
  * @param {Parameters<typeof decodeSignalCommit>[1] & { allowStandaloneMinorFix?: boolean; requireMinorFixAllowlist?: boolean }} options
  */
@@ -652,8 +733,16 @@ export function decodeBranchSignal(commits, options = {}) {
     if (typeof commit.subject !== 'string' || !commit.subject.trim()) continue;
     if (isNoiseSignalSubject(commit.subject)) continue;
 
-    // Only stop at protocol signal subjects; ignore regular implementation commits.
-    if (!commit.subject.startsWith('[')) continue;
+    // Ignore ordinary commits (including bracketed scopes like "[docs] tidy") outside protocol namespaces.
+    if (!PROTOCOL_NAMESPACE_RE.test(commit.subject)) continue;
+
+    if (commit.subject.startsWith('[STACK:')) {
+      return Object.freeze({
+        signal: null,
+        meta: parseStackSyncSubject(commit.subject),
+      });
+    }
+
     const parsedSubject = parseSignalSubject(commit.subject, {
       allowEmptySummary: options.allowEmptySummary === true,
     });
@@ -669,15 +758,15 @@ export function decodeBranchSignal(commits, options = {}) {
         break;
       }
 
-      const decodedSelf = decodeSignalCommit(commit, {
-        ...options,
-        expectedReadySha: null,
-        expectedBaseSha: null,
-        expectedReviewer: null,
-      });
-
       const parentIsPass = parentCommit && parentCommit.subject.startsWith('[REVIEW:PASS]');
       if (!parentIsPass) {
+        const decodedSelf = decodeSignalCommit(commit, {
+          ...options,
+          parentPass: null,
+          expectedReadySha: null,
+          expectedBaseSha: null,
+          expectedReviewer: null,
+        });
         if (!allowStandalone) {
           fail('INVALID_BINDING', 'BUILD:MINOR_FIX must sit directly on top of a valid REVIEW:PASS commit', 'parents');
         }
@@ -688,26 +777,25 @@ export function decodeBranchSignal(commits, options = {}) {
       if (options.requireMinorFixAllowlist === true && (!decodedParent.meta.minorFixAllowed || decodedParent.meta.minorFixAllowed.length === 0)) {
         fail('MISSING_FIELD', 'Parent REVIEW:PASS is missing required MINOR_FIX_ALLOWED header', 'MINOR_FIX_ALLOWED');
       }
-      if (decodedSelf.signal.objectFormat !== decodedParent.signal.objectFormat) {
-        fail('INVALID_BINDING', 'BUILD:MINOR_FIX and parent REVIEW:PASS use different Git object formats', 'commitSha');
-      }
-      // If the MINOR_FIX commit itself carries bindings, they must match the parent PASS identically.
+      const decodedSelf = decodeSignalCommit(commit, {
+        ...options,
+        parentPass: decodedParent,
+        expectedReadySha: null,
+        expectedBaseSha: null,
+        expectedReviewer: null,
+      });
       if (decodedSelf.meta.headersPresent) {
-        for (const [, field] of HEADER_FIELD_KEYS) {
-          if (decodedSelf.signal[field] !== decodedParent.signal[field]) {
-            fail('INVALID_BINDING', `BUILD:MINOR_FIX ${field} contradicts parent REVIEW:PASS`, field);
-          }
-        }
         return Object.freeze({
           signal: decodedSelf.signal,
           meta: Object.freeze({
             ...decodedSelf.meta,
+            passBindingValid: false,
             parentPass: decodedParent,
           }),
         });
       }
 
-      // Inherit parent PASS bindings while preserving kind: 'MINOR_FIX' (never 'PASS').
+      // Inherit parent PASS bindings while preserving kind: 'MINOR_FIX' and passBindingValid: false.
       const inherited = validateHandshakeSignal({
         schema: HANDSHAKE_SIGNAL_SCHEMA,
         version: CONTRACT_VERSION,
@@ -729,7 +817,7 @@ export function decodeBranchSignal(commits, options = {}) {
         signal: inherited,
         meta: Object.freeze({
           ...decodedSelf.meta,
-          passBindingValid: true,
+          passBindingValid: false,
           minimal: false,
           inheritedFromPass: true,
           parentPass: decodedParent,
@@ -746,8 +834,16 @@ export function decodeBranchSignal(commits, options = {}) {
 /**
  * Validate a branch's signal sequence (ordered newest-first) for round monotonicity,
  * duplicate READY rounds, mismatched READY references on FIX/PASS, and stale PASS commits.
+ *
+ * Reviewability rules for `PASS` (matching `core/handshake.sh` direct-parent semantics):
+ * - Noise/liveness commits (`[HEARTBEAT]`, `[PING]`, `[SYNC:HEARTBEAT*]`, `[SYNC:PING*]`)
+ *   are skipped and leave the current reviewable `READY` intact.
+ * - `FIX`, `ESCALATE`, `ABORT`, `PASS`, `MINOR_FIX`, `STACK:SYNC`, `SYNC:PROPOSE|DECIDE|TALK`,
+ *   and any non-noise implementation commit (including bracketed scopes like `[docs] tidy`)
+ *   clear the reviewable `READY`; a fresh `READY` is required before a new `PASS`.
+ * - When `amendHeadSha` is supplied, the `READY` named by `PASS` must come strictly after `amendHeadSha`.
  * @param {Array<{ sha: string; subject: string; body?: string; committedAt?: string; parents?: string[] }>} commits
- * @param {{ branch: string; allowedAgents?: string | Iterable<string> | null; expectedBaseSha?: string | null; amendHeadSha?: string | null; allowEmptySummary?: boolean }} options
+ * @param {{ branch: string; allowedAgents?: string | Iterable<string> | null; allowedAgentsRegexEscaped?: boolean; expectedBaseSha?: string | null; amendHeadSha?: string | null; allowEmptySummary?: boolean }} options
  */
 export function validateSignalSequence(commits, options = {}) {
   if (!Array.isArray(commits)) {
@@ -760,8 +856,11 @@ export function validateSignalSequence(commits, options = {}) {
   const chronological = [...commits].reverse();
   let lastReadyRound = 0;
   let lastReadySha = null;
+  let reviewableReadySha = null;
+  let reviewableAfterAmend = !options.amendHeadSha;
   let lastFixRound = 0;
-  let seenAmendHead = options.amendHeadSha ? false : true;
+  let seenAmendHead = !options.amendHeadSha;
+  let prevNonNoiseDecoded = null;
   const readyByRound = new Map();
   const decodedSignals = [];
 
@@ -769,66 +868,117 @@ export function validateSignalSequence(commits, options = {}) {
     if (!commit || typeof commit !== 'object') {
       fail('INVALID_TYPE', 'commit entry must be a plain object', 'commits');
     }
-    if (typeof commit.subject === 'string' && commit.subject.trim() && !isNoiseSignalSubject(commit.subject) && commit.subject.startsWith('[')) {
-      const decoded = decodeSignalCommit(commit, {
-        branch: options.branch,
-        allowedAgents: options.allowedAgents ?? null,
-        allowEmptySummary: options.allowEmptySummary === true,
-      });
-      const { signal } = decoded;
-      decodedSignals.push(decoded);
+    const subject = typeof commit.subject === 'string' ? commit.subject : '';
+    const isNoise = !subject.trim() ? false : isNoiseSignalSubject(subject);
 
-      if (signal.kind === 'READY') {
-        if (readyByRound.has(signal.round)) {
-          fail('CONTRADICTORY_SIGNAL', `Duplicate BUILD:READY:${signal.round} commit (${signal.commitSha})`, 'round');
-        }
-        if (signal.round <= lastReadyRound) {
-          fail('STALE_SIGNAL', `BUILD:READY:${signal.round} regresses behind round ${lastReadyRound}`, 'round');
-        }
-        if (signal.round !== lastReadyRound + 1) {
-          fail('INVALID_FORMAT', `BUILD:READY:${signal.round} skips expected round ${lastReadyRound + 1}`, 'round');
-        }
-        lastReadyRound = signal.round;
-        lastReadySha = signal.commitSha;
-        readyByRound.set(signal.round, signal.commitSha);
-      } else if (signal.kind === 'FIX') {
-        if (lastReadyRound === 0) {
-          fail('CONTRADICTORY_SIGNAL', `REVIEW:FIX:${signal.round} appears before any BUILD:READY commit`, 'round');
-        }
-        if (signal.round <= lastFixRound) {
-          fail('STALE_SIGNAL', `REVIEW:FIX:${signal.round} regresses behind previous FIX round ${lastFixRound}`, 'round');
-        }
-        if (signal.round !== lastReadyRound) {
-          fail('CONTRADICTORY_SIGNAL', `REVIEW:FIX:${signal.round} does not match latest BUILD:READY:${lastReadyRound}`, 'round');
-        }
-        if (signal.readySha !== null && signal.readySha !== lastReadySha) {
-          fail('STALE_SIGNAL', `REVIEW:FIX:${signal.round} references ${signal.readySha} instead of latest READY ${lastReadySha}`, 'READY');
-        }
-        lastFixRound = signal.round;
-      } else if (signal.kind === 'MINOR_FIX') {
-        if (signal.readySha !== null) {
-          if (!lastReadySha) {
-            fail('CONTRADICTORY_SIGNAL', 'BUILD:MINOR_FIX with bindings appears before any BUILD:READY commit', 'READY');
-          }
-          if (signal.readySha !== lastReadySha) {
-            fail('STALE_SIGNAL', `BUILD:MINOR_FIX references ${signal.readySha} instead of latest READY ${lastReadySha}`, 'READY');
-          }
-        }
-      } else if (signal.kind === 'PASS') {
+    if (isNoise) {
+      // Liveness commits leave reviewableReadySha and prevNonNoiseDecoded intact.
+      if (options.amendHeadSha && commit.sha === options.amendHeadSha) {
+        seenAmendHead = true;
+      }
+      continue;
+    }
+
+    if (!subject.trim() || !PROTOCOL_NAMESPACE_RE.test(subject)) {
+      // Ordinary implementation commits (including "[docs] tidy") invalidate any prior reviewable READY.
+      reviewableReadySha = null;
+      reviewableAfterAmend = false;
+      prevNonNoiseDecoded = null;
+      if (options.amendHeadSha && commit.sha === options.amendHeadSha) {
+        seenAmendHead = true;
+      }
+      continue;
+    }
+
+    if (subject.startsWith('[STACK:')) {
+      parseStackSyncSubject(subject);
+      reviewableReadySha = null;
+      reviewableAfterAmend = false;
+      prevNonNoiseDecoded = null;
+      if (options.amendHeadSha && commit.sha === options.amendHeadSha) {
+        seenAmendHead = true;
+      }
+      continue;
+    }
+
+    const parentPass = prevNonNoiseDecoded?.signal?.kind === 'PASS' ? prevNonNoiseDecoded : null;
+    const decoded = decodeSignalCommit(commit, {
+      branch: options.branch,
+      allowedAgents: options.allowedAgents ?? null,
+      allowedAgentsRegexEscaped: options.allowedAgentsRegexEscaped === true,
+      allowEmptySummary: options.allowEmptySummary === true,
+      parentPass,
+    });
+    const { signal } = decoded;
+    decodedSignals.push(decoded);
+
+    if (signal.kind === 'READY') {
+      if (readyByRound.has(signal.round)) {
+        fail('CONTRADICTORY_SIGNAL', `Duplicate BUILD:READY:${signal.round} commit (${signal.commitSha})`, 'round');
+      }
+      if (signal.round <= lastReadyRound) {
+        fail('STALE_SIGNAL', `BUILD:READY:${signal.round} regresses behind round ${lastReadyRound}`, 'round');
+      }
+      if (signal.round !== lastReadyRound + 1) {
+        fail('INVALID_FORMAT', `BUILD:READY:${signal.round} skips expected round ${lastReadyRound + 1}`, 'round');
+      }
+      lastReadyRound = signal.round;
+      lastReadySha = signal.commitSha;
+      reviewableReadySha = signal.commitSha;
+      reviewableAfterAmend = seenAmendHead;
+      readyByRound.set(signal.round, signal.commitSha);
+    } else if (signal.kind === 'FIX') {
+      if (lastReadyRound === 0) {
+        fail('CONTRADICTORY_SIGNAL', `REVIEW:FIX:${signal.round} appears before any BUILD:READY commit`, 'round');
+      }
+      if (signal.round <= lastFixRound) {
+        fail('STALE_SIGNAL', `REVIEW:FIX:${signal.round} regresses behind previous FIX round ${lastFixRound}`, 'round');
+      }
+      if (signal.round !== lastReadyRound) {
+        fail('CONTRADICTORY_SIGNAL', `REVIEW:FIX:${signal.round} does not match latest BUILD:READY:${lastReadyRound}`, 'round');
+      }
+      if (signal.readySha !== null && signal.readySha !== lastReadySha) {
+        fail('STALE_SIGNAL', `REVIEW:FIX:${signal.round} references ${signal.readySha} instead of latest READY ${lastReadySha}`, 'READY');
+      }
+      lastFixRound = signal.round;
+      reviewableReadySha = null;
+      reviewableAfterAmend = false;
+    } else if (signal.kind === 'MINOR_FIX') {
+      if (signal.readySha !== null) {
         if (!lastReadySha) {
-          fail('CONTRADICTORY_SIGNAL', 'REVIEW:PASS appears before any BUILD:READY commit', 'READY');
+          fail('CONTRADICTORY_SIGNAL', 'BUILD:MINOR_FIX with bindings appears before any BUILD:READY commit', 'READY');
         }
         if (signal.readySha !== lastReadySha) {
-          fail('STALE_SIGNAL', `REVIEW:PASS references ${signal.readySha} instead of latest READY ${lastReadySha}`, 'READY');
-        }
-        if (options.expectedBaseSha && signal.baseSha !== options.expectedBaseSha) {
-          fail('STALE_SIGNAL', `REVIEW:PASS BASE: ${signal.baseSha} does not match expected ${options.expectedBaseSha}`, 'BASE');
-        }
-        if (options.amendHeadSha && !seenAmendHead) {
-          fail('STALE_SIGNAL', `REVIEW:PASS predates or equals amendment head ${options.amendHeadSha}`, 'READY');
+          fail('STALE_SIGNAL', `BUILD:MINOR_FIX references ${signal.readySha} instead of latest READY ${lastReadySha}`, 'READY');
         }
       }
+      reviewableReadySha = null;
+      reviewableAfterAmend = false;
+    } else if (signal.kind === 'PASS') {
+      if (!lastReadySha) {
+        fail('CONTRADICTORY_SIGNAL', 'REVIEW:PASS appears before any BUILD:READY commit', 'READY');
+      }
+      if (!reviewableReadySha) {
+        fail('STALE_SIGNAL', `REVIEW:PASS has no reviewable BUILD:READY commit directly before it (latest READY ${lastReadySha})`, 'READY');
+      }
+      if (signal.readySha !== reviewableReadySha) {
+        fail('STALE_SIGNAL', `REVIEW:PASS references ${signal.readySha} instead of reviewable READY ${reviewableReadySha}`, 'READY');
+      }
+      if (options.expectedBaseSha && signal.baseSha !== options.expectedBaseSha) {
+        fail('STALE_SIGNAL', `REVIEW:PASS BASE: ${signal.baseSha} does not match expected ${options.expectedBaseSha}`, 'BASE');
+      }
+      if (options.amendHeadSha && !reviewableAfterAmend) {
+        fail('STALE_SIGNAL', `REVIEW:PASS references READY ${reviewableReadySha} which predates or equals amendment head ${options.amendHeadSha}`, 'READY');
+      }
+      reviewableReadySha = null;
+      reviewableAfterAmend = false;
+    } else {
+      // ESCALATE, ABORT, SYNC_BUILDER, SYNC_REVIEWER all invalidate any prior reviewable READY.
+      reviewableReadySha = null;
+      reviewableAfterAmend = false;
     }
+
+    prevNonNoiseDecoded = decoded;
     if (options.amendHeadSha && commit.sha === options.amendHeadSha) {
       seenAmendHead = true;
     }
@@ -961,6 +1111,7 @@ export function encodeSignalCommit(signal, options = {}) {
     {
       branch: valid.branch,
       source: valid.source,
+      parentPass: options.parentPass ?? null,
     },
   );
 
@@ -971,11 +1122,12 @@ export function encodeSignalCommit(signal, options = {}) {
  * Strictly extract READY, BASE, and REVIEWER binding metadata from a [REVIEW:PASS] commit body.
  * Returns `{ readySha, baseSha, reviewerAgent, objectFormat }` or throws SignalCodecError.
  * @param {string} body
- * @param {{ allowedAgents?: string | Iterable<string> | null }} [options]
+ * @param {{ allowedAgents?: string | Iterable<string> | null; allowedAgentsRegexEscaped?: boolean }} [options]
  */
 export function parsePassBindingBody(body, options = {}) {
   const headers = parseSignalHeaders(body, {
     allowedAgents: options.allowedAgents ?? null,
+    allowedAgentsRegexEscaped: options.allowedAgentsRegexEscaped === true,
     rejectSpoofedCoreMarkers: true,
   });
   if (!headers.readySha || !headers.baseSha || !headers.reviewerAgent) {
@@ -1033,7 +1185,16 @@ function readJsonInput(inputPath) {
 
 function parseCliArgs(args) {
   if (args.length === 0 || args[0] === '--help' || args[0] === '-h' || args[0] === 'help') {
-    return { command: 'help', inputPath: null, format: 'json', agents: null, branch: null, requireSquash: false, requireDeployNo: false };
+    return {
+      command: 'help',
+      inputPath: null,
+      format: 'json',
+      agents: null,
+      agentsRegexEscaped: false,
+      branch: null,
+      requireSquash: false,
+      requireDeployNo: false,
+    };
   }
   const command = args[0];
   if (!['parse-pass', 'parse-directives', 'decode', 'encode', 'validate-sequence'].includes(command)) {
@@ -1042,6 +1203,7 @@ function parseCliArgs(args) {
   let inputPath = null;
   let format = 'json';
   let agents = null;
+  let agentsRegexEscaped = false;
   let branch = null;
   let requireSquash = false;
   let requireDeployNo = false;
@@ -1062,6 +1224,12 @@ function parseCliArgs(args) {
     } else if (arg === '--agents') {
       if (i + 1 >= args.length) fail('MISSING_FIELD', '--agents requires a comma/pipe-separated list', 'agents');
       agents = args[i + 1];
+      agentsRegexEscaped = false;
+      i += 1;
+    } else if (arg === '--agents-re') {
+      if (i + 1 >= args.length) fail('MISSING_FIELD', '--agents-re requires a regex-escaped alternation', 'agents');
+      agents = args[i + 1];
+      agentsRegexEscaped = true;
       i += 1;
     } else if (arg === '--branch') {
       if (i + 1 >= args.length) fail('MISSING_FIELD', '--branch requires a branch name', 'branch');
@@ -1075,12 +1243,12 @@ function parseCliArgs(args) {
       fail('UNKNOWN_FLAG', `Unknown option "${arg}"`, 'args');
     }
   }
-  return { command, inputPath, format, agents, branch, requireSquash, requireDeployNo };
+  return { command, inputPath, format, agents, agentsRegexEscaped, branch, requireSquash, requireDeployNo };
 }
 
 function formatHelp() {
   return `Usage:
-  node packages/handshake/index.mjs parse-pass [--input <file|->] [--agents <a,b|a|b>] [--format json|shell]
+  node packages/handshake/index.mjs parse-pass [--input <file|->] [--agents <a,b|a|b> | --agents-re <escaped-re>] [--format json|shell]
   node packages/handshake/index.mjs parse-directives [--input <file|->] [--require-squash] [--require-deploy-no] [--format json|shell]
   node packages/handshake/index.mjs decode [--input <file|->] [--branch <topic>]
   node packages/handshake/index.mjs encode [--input <file|->]
@@ -1103,7 +1271,10 @@ if (isEntrypoint) {
     if (opts.command === 'help') {
       process.stdout.write(formatHelp());
     } else if (opts.command === 'parse-pass') {
-      const parsed = parsePassBindingBody(readTextInput(opts.inputPath), { allowedAgents: opts.agents });
+      const parsed = parsePassBindingBody(readTextInput(opts.inputPath), {
+        allowedAgents: opts.agents,
+        allowedAgentsRegexEscaped: opts.agentsRegexEscaped,
+      });
       if (opts.format === 'shell') {
         process.stdout.write(`${parsed.readySha} ${parsed.baseSha} ${parsed.reviewerAgent}\n`);
       } else {

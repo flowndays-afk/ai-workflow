@@ -13,6 +13,7 @@ const LOCAL_CI_SRC = path.join(REPO_ROOT, 'core/verify-local-ci.sh');
 const CARRYOVER_SRC = path.join(REPO_ROOT, 'core/review-carryover.mjs');
 const CONTRACTS_SRC = path.join(REPO_ROOT, 'packages/contracts/index.mjs');
 const VERIFICATION_SRC = path.join(REPO_ROOT, 'packages/verification/index.mjs');
+const HANDSHAKE_SRC = path.join(REPO_ROOT, 'packages/handshake/index.mjs');
 
 function makeTempDir(prefix = 'ai-wf-hs-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -37,6 +38,7 @@ function runHs(cwd, args, envExtra = {}) {
   delete env.HS_ISOLATED_ENV;
   delete env.HS_EVIDENCE_OUT;
   delete env.HS_VERIFICATION_MODULE;
+  delete env.HS_SIGNAL_CODEC;
   delete env.HS_CONFIG_LOADER;
   delete env.HS_CONFIG_REF;
   delete env.HS_DEFAULT_BRANCH;
@@ -77,8 +79,10 @@ function createFixtureRepo(t, { configOverrides = {}, seedPlanIds = true, seedWo
   fs.copyFileSync(CARRYOVER_SRC, path.join(work, 'core/review-carryover.mjs'));
   fs.mkdirSync(path.join(work, 'packages/contracts'), { recursive: true });
   fs.mkdirSync(path.join(work, 'packages/verification'), { recursive: true });
+  fs.mkdirSync(path.join(work, 'packages/handshake'), { recursive: true });
   fs.copyFileSync(CONTRACTS_SRC, path.join(work, 'packages/contracts/index.mjs'));
   fs.copyFileSync(VERIFICATION_SRC, path.join(work, 'packages/verification/index.mjs'));
+  fs.copyFileSync(HANDSHAKE_SRC, path.join(work, 'packages/handshake/index.mjs'));
 
   const baseConfig = {
     schemaVersion: 1,

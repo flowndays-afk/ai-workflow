@@ -105,20 +105,20 @@
         {
           "name": "contracts",
           "contractMajor": 1,
-          "minVersion": "1.0.0"
+          "minVersion": "1.0.1"
         }
       ],
       "files": [
         {
           "path": "packages/handshake/README.md",
           "vendoredPath": "scripts/collab/handshake/README.md",
-          "sha256": "8010a7359988258ff55831262b1c6f9a22046e41930b997fc781898409c4c6df",
+          "sha256": "65d2b7a194549381936812e4c139b95828fa6b046b22798163d960db5d0a671c",
           "executable": false
         },
         {
           "path": "packages/handshake/index.mjs",
           "vendoredPath": "scripts/collab/handshake/index.mjs",
-          "sha256": "e901ad00d48d2f9f19bd187ce8c09da82e8fda3a1a79ea2f8186961b0a3e20eb",
+          "sha256": "564d4449ca306671c1ef1e89088629afd176261311c0d9f607051cd1c98229c8",
           "executable": false
         }
       ]
