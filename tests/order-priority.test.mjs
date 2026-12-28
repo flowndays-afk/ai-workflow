@@ -100,3 +100,74 @@ test('evaluateOrderSchedule handles cycles, dead-blocked propagation, recursive 
   assert.equal(formatDeclaredPriority({ declaredPriority: null, declaredStatus: 'duplicate', declaredRaw: 'P0 | P1' }), 'duplicate(P0 | P1)');
   assert.equal(formatDeclaredPriority({ declaredPriority: null, declaredStatus: 'invalid', declaredRaw: 'P9' }), 'invalid(P9)');
 });
+
+test('core/order-priority.mjs shim delegates to packages/orders, supports vendored layout, and fails closed', async (t) => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { pathToFileURL } = await import('node:url');
+  const direct = await import('../packages/orders/index.mjs');
+  const shim = await import('../core/order-priority.mjs');
+
+  for (const name of [
+    'VALID_PRIORITIES',
+    'DEFAULT_FIXED_P0_IDS',
+    'DEFAULT_NEW_PRIORITY_RULE_MIN_ID',
+    'FIXED_P0_IDS',
+    'NEW_PRIORITY_RULE_MIN_ID',
+    'LEGACY_FALLBACK_PRIORITY',
+    'DUPLICATE_PRIORITY_PREFIX',
+    'PRIORITY_LABELS',
+    'cleanOrderId',
+    'ledgerEventState',
+    'parseOrderIdParts',
+    'compareOrderIds',
+    'isValidPriority',
+    'priorityRank',
+    'parseAfterDependencies',
+    'parseHeaderPriorityValue',
+    'inspectOrderPriorityHeader',
+    'validateOrderPriorityHeader',
+    'computeBasePriority',
+    'compareByEffectivePriority',
+    'evaluateOrderSchedule',
+    'formatDeclaredPriority',
+    'formatInheritanceSource',
+    'formatPrioritySummary',
+  ]) {
+    assert.equal(shim[name], direct[name], `shim export ${name} must reference packages/orders/index.mjs directly`);
+  }
+
+  // Vendored host layout (scripts/collab/order-priority.mjs -> ./orders/index.mjs + ./contracts/index.mjs)
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'aiwf-orders-shim-'));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const collab = path.join(tmp, 'scripts/collab');
+  fs.mkdirSync(path.join(collab, 'orders'), { recursive: true });
+  fs.mkdirSync(path.join(collab, 'contracts'), { recursive: true });
+  fs.copyFileSync(path.resolve('core/order-priority.mjs'), path.join(collab, 'order-priority.mjs'));
+  fs.copyFileSync(path.resolve('packages/orders/index.mjs'), path.join(collab, 'orders/index.mjs'));
+  fs.copyFileSync(path.resolve('packages/contracts/index.mjs'), path.join(collab, 'contracts/index.mjs'));
+  const vendored = await import(`${pathToFileURL(path.join(collab, 'order-priority.mjs')).href}?t=vendored`);
+  assert.equal(vendored.evaluateOrderSchedule([{ id: '1', state: 'NEW', priority: 'P1' }]).byId.get('1').effectivePriority, 'P1');
+
+  // Missing sibling contracts fails closed
+  fs.unlinkSync(path.join(collab, 'contracts/index.mjs'));
+  await assert.rejects(
+    () => import(`${pathToFileURL(path.join(collab, 'order-priority.mjs')).href}?t=missing-contracts`),
+    /ORDERS_EVALUATOR_INVALID: missing sibling contracts module/,
+  );
+
+  // Missing orders evaluator fails closed
+  fs.unlinkSync(path.join(collab, 'orders/index.mjs'));
+  await assert.rejects(
+    () => import(`${pathToFileURL(path.join(collab, 'order-priority.mjs')).href}?t=missing-orders`),
+    /ORDERS_EVALUATOR_UNAVAILABLE/,
+  );
+
+  // Symlinked orders evaluator fails closed
+  fs.symlinkSync(path.resolve('packages/orders/index.mjs'), path.join(collab, 'orders/index.mjs'));
+  await assert.rejects(
+    () => import(`${pathToFileURL(path.join(collab, 'order-priority.mjs')).href}?t=symlink-orders`),
+    /ORDERS_EVALUATOR_INVALID: refusing symlink/,
+  );
+});

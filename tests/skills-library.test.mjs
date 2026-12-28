@@ -120,6 +120,10 @@ test('review-factory scan.sh and watch.sh pass syntax check and run on SHA-256 f
   fs.copyFileSync(path.join(REPO_ROOT, 'core/config-loader.mjs'), path.join(work, 'core/config-loader.mjs'));
   fs.copyFileSync(path.join(REPO_ROOT, 'core/handshake.sh'), path.join(work, 'core/handshake.sh'));
   fs.chmodSync(path.join(work, 'core/handshake.sh'), 0o755);
+  fs.mkdirSync(path.join(work, 'packages/contracts'), { recursive: true });
+  fs.mkdirSync(path.join(work, 'packages/orders'), { recursive: true });
+  fs.copyFileSync(path.join(REPO_ROOT, 'packages/contracts/index.mjs'), path.join(work, 'packages/contracts/index.mjs'));
+  fs.copyFileSync(path.join(REPO_ROOT, 'packages/orders/index.mjs'), path.join(work, 'packages/orders/index.mjs'));
 
   fs.mkdirSync(path.join(work, 'skills/factories/review-factory/scripts'), { recursive: true });
   fs.copyFileSync(SCAN_SCRIPT, path.join(work, 'skills/factories/review-factory/scripts/scan.sh'));
