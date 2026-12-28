@@ -112,6 +112,15 @@ test('packages/handshake exposes explicit public API, respects dependency bounda
     const diff = compareModuleInventories(baseline, listed.manifest);
     assert.equal(diff.ok, true, diff.problems.map((p) => `${p.code}: ${p.message}`).join('\n'));
     assert.equal(diff.compatible, true);
+  }
+
+  // Check the original upgrade against the actual pre-codec inventory (6f9792a).
+  // The origin/main compatibility check above also runs after the codec ships.
+  {
+    const baseline = JSON.parse(fs.readFileSync(new URL('./fixtures/pre-handshake-manifest.json', import.meta.url), 'utf8'));
+    const diff = compareModuleInventories(baseline, listed.manifest);
+    assert.equal(diff.ok, true, diff.problems.map((p) => p.message).join('\n'));
+    assert.equal(diff.compatible, true);
     assert.deepEqual(diff.patched, ['contracts']);
     assert.deepEqual(diff.unchanged, ['registry', 'verification']);
     assert.deepEqual(diff.added, ['handshake']);
