@@ -7469,7 +7469,7 @@ case "$CMD" in
         echo "=== MERGE_BLOCKED: trusted handshake signal codec unavailable on origin/$BASE ==="
         exit 1
       fi
-      git log -1 --format=%B "$REVIEW_VERDICT_SHA" | env -u NODE_OPTIONS -u NODE_PATH -u HS_SIGNAL_CODEC node "$_mp_sc_dir/handshake/index.mjs" parse-directives --require-squash --require-deploy-no --format shell >/dev/null || {
+      git log -1 --format=%B "$REVIEW_VERDICT_SHA" | env -u NODE_OPTIONS -u NODE_PATH -u HS_SIGNAL_CODEC node "$_mp_sc_dir/handshake/index.mjs" parse-directives --agents-re "$HS_ALLOWED_AGENTS_RE" --require-squash --require-deploy-no --format shell >/dev/null || {
         rm -rf "$_mp_sc_dir"
         echo '=== MERGE_BLOCKED: require MERGE: squash and DEPLOY: NO ==='
         exit 1

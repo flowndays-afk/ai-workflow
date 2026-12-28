@@ -977,6 +977,28 @@ for (const objectFormat of ['sha1', 'sha256']) {
       'contradicting MINOR_FIX over PASS',
     );
 
+    // [10-N6]: When MINOR_FIX supplies parents over a PASS, parents must name that PASS commit.
+    const matchingParentMinor = { ...bareMinor, parents: [p1.sha] };
+    const decodedMatchingParent = codec.decodeBranchSignal([matchingParentMinor, p1, r1], { branch });
+    assert.equal(decodedMatchingParent.signal.kind, 'MINOR_FIX');
+    assert.equal(decodedMatchingParent.meta.inheritedFromPass, true);
+    assert.equal(decodedMatchingParent.meta.passBindingValid, false);
+    expectCodecError(
+      () => codec.decodeBranchSignal([{ ...bareMinor, parents: [oids.other] }, p1, r1], { branch }),
+      'INVALID_BINDING',
+      'MINOR_FIX with wrong parent SHA',
+    );
+    expectCodecError(
+      () => codec.decodeBranchSignal([{ ...bareMinor, parents: [p1.sha, oids.other] }, p1, r1], { branch }),
+      'INVALID_BINDING',
+      'MINOR_FIX with multiple parents',
+    );
+    expectCodecError(
+      () => codec.decodeBranchSignal([{ ...bareMinor, parents: ['not-an-oid'] }, p1, r1], { branch }),
+      'INVALID_OID',
+      'MINOR_FIX with invalid parent OID',
+    );
+
     // [10-F5]: CommonMark fence rules match parsePrCommentSignal.
     const infoStringCloser = ['```', '```js', passBody(oids.ready)].join('\n');
     expectCodecError(
@@ -990,6 +1012,20 @@ for (const objectFormat of ['sha1', 'sha256']) {
       'FORGED_MARKER',
       'fence not closed by 8-space indented backticks',
     );
+    // [10-N8]: NBSP after closing backticks does not close a CommonMark fence; ASCII spaces/tabs do.
+    const nbspCloser = ['```', '```\u00a0', passBody(oids.ready)].join('\n');
+    expectCodecError(
+      () => codec.decodeSignalCommit({ sha: oids.pass, subject: '[REVIEW:PASS] nbsp close', body: nbspCloser, committedAt: ts }, { branch }),
+      'FORGED_MARKER',
+      'fence not closed by ``` + NBSP',
+    );
+    const spaceTabCloser = ['```', 'example', '``` \t', passBody(oids.ready)].join('\n');
+    const decodedClosed = codec.decodeSignalCommit(
+      { sha: oids.pass, subject: '[REVIEW:PASS] space-tab close OK', body: spaceTabCloser, committedAt: ts },
+      { branch },
+    );
+    assert.equal(decodedClosed.signal.kind, 'PASS');
+    assert.equal(decodedClosed.meta.passBindingValid, true);
     const inlineCodeThenPass = ['```inline code```', passBody(oids.ready)].join('\n');
     const decodedInline = codec.decodeSignalCommit(
       { sha: oids.pass, subject: '[REVIEW:PASS] inline code OK', body: inlineCodeThenPass, committedAt: ts },
@@ -1015,19 +1051,57 @@ for (const objectFormat of ['sha1', 'sha256']) {
     bindGitHubOrigin(f.work, f.remote);
     bindGitHubOrigin(f.reviewer, f.remote);
 
-    // Direct CLI --agents-re test (matching core/config-loader.mjs escapeRegExp output).
+    // Direct CLI --agents-re test (matching core/config-loader.mjs escapeRegExp output) for parse-pass and parse-directives.
     const baseSha = git(f.work, 'rev-parse', 'origin/main');
     const agentsRe = 'claude|codex|antigravity|Gemini|gpt-5\\.1';
+    const agentsCsv = 'claude,codex,antigravity,Gemini,gpt-5.1';
     for (const reviewer of ['Gemini', 'gpt-5.1', 'claude']) {
       const body = `READY: ${baseSha}\nBASE: ${baseSha}\nREVIEWER: ${reviewer}\nMERGE: squash\nDEPLOY: NO\n`;
       const res = runCodecCli(['parse-pass', '--agents-re', agentsRe, '--format', 'shell'], body);
       assert.equal(res.status, 0, `${reviewer}: ${res.stderr}`);
       assert.equal(res.stdout.trim(), `${baseSha} ${baseSha} ${reviewer}`);
+
+      const dirRe = runCodecCli(['parse-directives', '--agents-re', agentsRe, '--require-squash', '--require-deploy-no', '--format', 'shell'], body);
+      assert.equal(dirRe.status, 0, `parse-directives --agents-re ${reviewer}: ${dirRe.stderr}`);
+      assert.equal(dirRe.stdout.trim(), 'MERGE=squash\nDEPLOY=NO');
+
+      const dirCsv = runCodecCli(['parse-directives', '--agents', agentsCsv, '--require-squash', '--require-deploy-no', '--format', 'shell'], body);
+      assert.equal(dirCsv.status, 0, `parse-directives --agents ${reviewer}: ${dirCsv.stderr}`);
+      assert.equal(dirCsv.stdout.trim(), 'MERGE=squash\nDEPLOY=NO');
+
+      const dirApi = codec.parseVerdictDirectives(body, {
+        allowedAgents: agentsRe,
+        allowedAgentsRegexEscaped: true,
+        requireSquash: true,
+        requireDeployNo: true,
+      });
+      assert.equal(dirApi.mergeDirective, 'squash');
+      assert.equal(dirApi.deployDirective, 'NO');
     }
     for (const badReviewer of ['gemini', 'gpt-5x1', 'unknown']) {
       const body = `READY: ${baseSha}\nBASE: ${baseSha}\nREVIEWER: ${badReviewer}\nMERGE: squash\nDEPLOY: NO\n`;
       const res = runCodecCli(['parse-pass', '--agents-re', agentsRe, '--format', 'shell'], body);
       assert.equal(res.status, 1, `expected rejection for ${badReviewer}`);
+      const dirBad = runCodecCli(['parse-directives', '--agents-re', agentsRe, '--require-squash', '--require-deploy-no', '--format', 'shell'], body);
+      assert.equal(dirBad.status, 1, `expected parse-directives rejection for ${badReviewer}`);
+      assert.match(dirBad.stderr, /INVALID_STATUS/);
+      expectCodecError(
+        () => codec.parseVerdictDirectives(body, {
+          allowedAgents: agentsRe,
+          allowedAgentsRegexEscaped: true,
+          requireSquash: true,
+          requireDeployNo: true,
+        }),
+        'INVALID_STATUS',
+        `parseVerdictDirectives rejects unlisted ${badReviewer}`,
+      );
+    }
+    // Without --agents/--agents-re, uppercase/dotted names still fail closed under the default actor pattern.
+    for (const nonDefault of ['Gemini', 'gpt-5.1']) {
+      const body = `READY: ${baseSha}\nBASE: ${baseSha}\nREVIEWER: ${nonDefault}\nMERGE: squash\nDEPLOY: NO\n`;
+      const dirNoList = runCodecCli(['parse-directives', '--require-squash', '--require-deploy-no', '--format', 'shell'], body);
+      assert.equal(dirNoList.status, 1, `expected rejection without agent list for ${nonDefault}`);
+      assert.match(dirNoList.stderr, /INVALID_FORMAT/);
     }
 
     // End-to-end merge-pr with Gemini as reviewer + valid config containing gpt-5.1.
@@ -1072,7 +1146,7 @@ for (const objectFormat of ['sha1', 'sha256']) {
     assert.notEqual(fencedMerge.status, 0);
     assert.match(fencedMerge.stdout + fencedMerge.stderr, /FORGED_MARKER/);
 
-    // Now push a clean READY:2 and valid Gemini PASS -> passes binding check and reaches CI/gh.
+    // Now push a clean READY:2 and valid Gemini PASS -> passes binding + directive checks, runs gate, and merges via gh.
     assert.equal(runHs(f.work, ['init-builder', 'main', branch], { HS_AGENT: 'antigravity', HS_CLAIM: bClaim }).status, 0);
     fs.appendFileSync(path.join(f.work, 'src/server/content/item.mjs'), '// gemini 2\n');
     assert.equal(runHs(f.work, ['push-ready', branch, '2', 'Ready 2'], { HS_AGENT: 'antigravity', HS_CLAIM: bClaim }).status, 0);
@@ -1084,7 +1158,7 @@ for (const objectFormat of ['sha1', 'sha256']) {
       ['[REVIEW:PASS] Gemini verified', '', `READY: ${r2Sha}`, `BASE: ${baseSha}`, 'REVIEWER: Gemini', 'MERGE: squash', 'DEPLOY: NO'].join('\n'),
     );
     assert.equal(runHs(f.reviewer, ['push-review', branch, validPass], { HS_AGENT: 'Gemini', HS_CLAIM: rClaim }).status, 0);
-    // Use fake gh that succeeds on pr:list and stops at pr:merge (proves binding check passed!).
+    // Use fake gh that succeeds on pr:list and emits FAKE_PR_MERGED on pr:merge.
     const fakeGhPass = createFakeGh(t, `
       case "$1:$2" in
         pr:list) echo "7" ;;
@@ -1097,8 +1171,48 @@ for (const objectFormat of ['sha1', 'sha256']) {
       HS_CLAIM: bClaim,
       PATH: fakeGhPass.envPath,
     });
-    assert.doesNotMatch(geminiMerge.stdout + geminiMerge.stderr, /missing or invalid READY\/BASE\/REVIEWER binding/);
-    assert.doesNotMatch(geminiMerge.stdout + geminiMerge.stderr, /Invalid allowed agent identifier/);
+    assert.equal(geminiMerge.status, 0, geminiMerge.stdout + geminiMerge.stderr);
+    assert.match(geminiMerge.stdout + geminiMerge.stderr, /FAKE_PR_MERGED/);
+
+    // End-to-end merge-pr with dotted reviewer name (gpt-5.1).
+    const dottedBranch = 'feat/plan-2-dotted-agent';
+    const cid2 = runHs(f.work, ['claim-id', 'Dotted agent check'], { HS_AGENT: 'codex' });
+    assert.equal(cid2.status, 0, cid2.stderr || cid2.stdout);
+    const orderFile2 = writeTmp(f.root, 'order-2.md', makeOrderText({
+      id: '2',
+      title: 'Dotted agent check',
+      branch: dottedBranch,
+      writeScope: 'src/server/content/item.mjs',
+      mergePolicy: 'AUTO_AFTER_PASS',
+      risk: 'R1',
+      workflow: 'CROSS',
+    }));
+    assert.equal(runHs(f.work, ['order-post', orderFile2], { HS_AGENT: 'codex' }).status, 0);
+    const bTake2 = runHs(f.work, ['order-take', 'builder', 'antigravity', '2'], { HS_AGENT: 'antigravity', HS_ROLE: 'builder' });
+    const bClaim2 = parseClaimToken(bTake2.stdout, 'builder');
+    assert.equal(runHs(f.work, ['order-start', 'builder', '2', bClaim2], { HS_AGENT: 'antigravity', HS_ROLE: 'builder' }).status, 0);
+    const rTake2 = runHs(f.reviewer, ['order-take', 'reviewer', 'gpt-5.1', '2'], { HS_AGENT: 'gpt-5.1', HS_ROLE: 'reviewer' });
+    const rClaim2 = parseClaimToken(rTake2.stdout, 'reviewer');
+    assert.equal(runHs(f.reviewer, ['order-start', 'reviewer', '2', rClaim2], { HS_AGENT: 'gpt-5.1', HS_ROLE: 'reviewer' }).status, 0);
+
+    assert.equal(runHs(f.work, ['init-builder', 'main', dottedBranch], { HS_AGENT: 'antigravity', HS_CLAIM: bClaim2 }).status, 0);
+    fs.appendFileSync(path.join(f.work, 'src/server/content/item.mjs'), '// gpt-5.1\n');
+    assert.equal(runHs(f.work, ['push-ready', dottedBranch, '1', 'Ready dotted'], { HS_AGENT: 'antigravity', HS_CLAIM: bClaim2 }).status, 0);
+    const dottedReadySha = git(f.work, 'rev-parse', 'HEAD');
+    assert.equal(runHs(f.reviewer, ['init-reviewer', 'main', dottedBranch, '2'], { HS_AGENT: 'gpt-5.1', HS_CLAIM: rClaim2 }).status, 0);
+    const dottedPass = writeTmp(
+      f.root,
+      'dotted-pass.txt',
+      ['[REVIEW:PASS] gpt-5.1 verified', '', `READY: ${dottedReadySha}`, `BASE: ${baseSha}`, 'REVIEWER: gpt-5.1', 'MERGE: squash', 'DEPLOY: NO'].join('\n'),
+    );
+    assert.equal(runHs(f.reviewer, ['push-review', dottedBranch, dottedPass], { HS_AGENT: 'gpt-5.1', HS_CLAIM: rClaim2 }).status, 0);
+    const dottedMerge = runHs(f.work, ['merge-pr', 'main', dottedBranch], {
+      HS_AGENT: 'antigravity',
+      HS_CLAIM: bClaim2,
+      PATH: fakeGhPass.envPath,
+    });
+    assert.equal(dottedMerge.status, 0, dottedMerge.stdout + dottedMerge.stderr);
+    assert.match(dottedMerge.stdout + dottedMerge.stderr, /FAKE_PR_MERGED/);
 
     // [10-N1]: removing packages/handshake/index.mjs on base ref fails closed (never falls back to awk).
     git(f.work, 'checkout', '-q', 'main');

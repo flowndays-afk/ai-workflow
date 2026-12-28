@@ -112,13 +112,13 @@
         {
           "path": "packages/handshake/README.md",
           "vendoredPath": "scripts/collab/handshake/README.md",
-          "sha256": "65d2b7a194549381936812e4c139b95828fa6b046b22798163d960db5d0a671c",
+          "sha256": "4975f2cc3c800824b6ab8920c013fd951598e4e9594c0dbdf6cf879865c20eec",
           "executable": false
         },
         {
           "path": "packages/handshake/index.mjs",
           "vendoredPath": "scripts/collab/handshake/index.mjs",
-          "sha256": "564d4449ca306671c1ef1e89088629afd176261311c0d9f607051cd1c98229c8",
+          "sha256": "ba1e950161f133e4dc207098ac81939269a936b1f23fd1e5e04d0a615b61cb59",
           "executable": false
         }
       ]

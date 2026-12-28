@@ -340,7 +340,7 @@ function parseMinorFixAllowedHeader(line) {
  * Enforces single-occurrence, exact uppercase keys, exact single-space separation,
  * no trailing junk, dual SHA-1/SHA-256 consistency, and rejects forged/indented/quoted/fenced markers.
  * @param {string} body
- * @param {{ allowedAgents?: string | Iterable<string> | null; expectedObjectFormat?: 'sha1' | 'sha256' | null; rejectSpoofedCoreMarkers?: boolean }} [options]
+ * @param {{ allowedAgents?: string | Iterable<string> | null; allowedAgentsRegexEscaped?: boolean; expectedObjectFormat?: 'sha1' | 'sha256' | null; rejectSpoofedCoreMarkers?: boolean }} [options]
  */
 export function parseSignalHeaders(body = '', options = {}) {
   if (!isPlainObject(options)) {
@@ -372,7 +372,7 @@ export function parseSignalHeaders(body = '', options = {}) {
     const line = lines[i];
     const fenceMatch = line.match(FENCE_LINE_RE);
     if (activeFence) {
-      if (fenceMatch && fenceMatch[1].startsWith(activeFence) && !fenceMatch[2].trim()) {
+      if (fenceMatch && fenceMatch[1].startsWith(activeFence) && /^[ \t]*$/.test(fenceMatch[2])) {
         activeFence = '';
         continue;
       }
@@ -784,6 +784,23 @@ export function decodeBranchSignal(commits, options = {}) {
         expectedBaseSha: null,
         expectedReviewer: null,
       });
+      if (commit.parents !== undefined) {
+        const fmt = detectObjectFormat(commit.sha);
+        if (!Array.isArray(commit.parents) || commit.parents.length !== 1) {
+          fail('INVALID_BINDING', 'BUILD:MINOR_FIX commit must have exactly one parent commit', 'parents');
+        }
+        const parentSha = commit.parents[0];
+        if (!isCommitOid(parentSha) || detectObjectFormat(parentSha) !== fmt) {
+          fail('INVALID_OID', 'BUILD:MINOR_FIX parent must be a valid commit OID matching object format', 'parents');
+        }
+        if (parentSha !== parentCommit.sha) {
+          fail(
+            'INVALID_BINDING',
+            `BUILD:MINOR_FIX parent commit ${parentSha} does not match parent REVIEW:PASS ${parentCommit.sha}`,
+            'parents',
+          );
+        }
+      }
       if (decodedSelf.meta.headersPresent) {
         return Object.freeze({
           signal: decodedSelf.signal,
@@ -1145,10 +1162,14 @@ export function parsePassBindingBody(body, options = {}) {
 /**
  * Strictly validate MERGE and DEPLOY directive lines from a review verdict commit body.
  * @param {string} body
- * @param {{ requireSquash?: boolean; requireDeployNo?: boolean }} [options]
+ * @param {{ requireSquash?: boolean; requireDeployNo?: boolean; allowedAgents?: string | Iterable<string> | null; allowedAgentsRegexEscaped?: boolean }} [options]
  */
 export function parseVerdictDirectives(body, options = {}) {
-  const headers = parseSignalHeaders(body, { rejectSpoofedCoreMarkers: true });
+  const headers = parseSignalHeaders(body, {
+    allowedAgents: options.allowedAgents ?? null,
+    allowedAgentsRegexEscaped: options.allowedAgentsRegexEscaped === true,
+    rejectSpoofedCoreMarkers: true,
+  });
   if (!headers.mergeDirective || !headers.deployDirective) {
     const missing = ['MERGE', 'DEPLOY'].filter((k) => headers.coreMissing.includes(k));
     fail('MISSING_FIELD', `Missing required verdict directive(s): ${missing.join(', ')}`, missing[0]);
@@ -1249,7 +1270,7 @@ function parseCliArgs(args) {
 function formatHelp() {
   return `Usage:
   node packages/handshake/index.mjs parse-pass [--input <file|->] [--agents <a,b|a|b> | --agents-re <escaped-re>] [--format json|shell]
-  node packages/handshake/index.mjs parse-directives [--input <file|->] [--require-squash] [--require-deploy-no] [--format json|shell]
+  node packages/handshake/index.mjs parse-directives [--input <file|->] [--agents <a,b|a|b> | --agents-re <escaped-re>] [--require-squash] [--require-deploy-no] [--format json|shell]
   node packages/handshake/index.mjs decode [--input <file|->] [--branch <topic>]
   node packages/handshake/index.mjs encode [--input <file|->]
   node packages/handshake/index.mjs validate-sequence [--input <file|->]
@@ -1282,6 +1303,8 @@ if (isEntrypoint) {
       }
     } else if (opts.command === 'parse-directives') {
       const parsed = parseVerdictDirectives(readTextInput(opts.inputPath), {
+        allowedAgents: opts.agents,
+        allowedAgentsRegexEscaped: opts.agentsRegexEscaped,
         requireSquash: opts.requireSquash,
         requireDeployNo: opts.requireDeployNo,
       });
