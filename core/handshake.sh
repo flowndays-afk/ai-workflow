@@ -27,10 +27,10 @@ hs_extract_trusted_file() {
   _htf_dest="$2"
   shift 2
   for _htf_p in "$@"; do
-    _htf_ls=$(git ls-tree "$_htf_ref" -- "$_htf_p" 2>/dev/null || true)
+    _htf_ls=$(GIT_NO_REPLACE_OBJECTS=1 git ls-tree "$_htf_ref" -- "$_htf_p" 2>/dev/null || true)
     case "$_htf_ls" in
       '100644 blob '*|'100755 blob '*)
-        if git show "$_htf_ref:$_htf_p" > "$_htf_dest" 2>/dev/null && [ -s "$_htf_dest" ]; then
+        if GIT_NO_REPLACE_OBJECTS=1 git show "$_htf_ref:$_htf_p" > "$_htf_dest" 2>/dev/null && [ -s "$_htf_dest" ]; then
           printf '%s\n' "$_htf_p"
           return 0
         fi ;;
@@ -3842,6 +3842,53 @@ run_local_ci_verify() {
     exit 1
   }
 
+  # Security invariant: NEVER trust caller-supplied HS_VERIFICATION_MODULE or candidate modules.
+  # Always extract verification/index.mjs and its sibling contracts/index.mjs from the exact
+  # same layout on BASE_SHA (never mixed across vendored and source layouts).
+  VERIFY_MOD=""
+  _vmod_found=0
+  for _vpair in \
+    "scripts/collab/verification/index.mjs:scripts/collab/contracts/index.mjs" \
+    "packages/verification/index.mjs:packages/contracts/index.mjs"
+  do
+    _vp_v="${_vpair%%:*}"
+    _vp_c="${_vpair#*:}"
+    _vp_v_ls=$(GIT_NO_REPLACE_OBJECTS=1 git ls-tree "$BASE_SHA" -- "$_vp_v" 2>/dev/null || true)
+    if [ -z "$_vp_v_ls" ]; then
+      continue
+    fi
+    case "$_vp_v_ls" in
+      '100644 blob '*|'100755 blob '*) ;;
+      *)
+        echo "=== MERGE_BLOCKED: refusing non-regular verification module on origin/$_lci_base ($_vp_v) ===" >&2
+        exit 1 ;;
+    esac
+    mkdir -p "$VERIFY_LOADER_DIR/verification" "$VERIFY_LOADER_DIR/contracts"
+    chmod 700 "$VERIFY_LOADER_DIR/verification" "$VERIFY_LOADER_DIR/contracts"
+    if ! hs_extract_trusted_file "$BASE_SHA" "$VERIFY_LOADER_DIR/verification/index.mjs" "$_vp_v" >/dev/null; then
+      echo "=== MERGE_BLOCKED: unable to extract trusted verification module on origin/$_lci_base ($_vp_v) ===" >&2
+      exit 1
+    fi
+    _vp_c_ls=$(GIT_NO_REPLACE_OBJECTS=1 git ls-tree "$BASE_SHA" -- "$_vp_c" 2>/dev/null || true)
+    case "$_vp_c_ls" in
+      '100644 blob '*|'100755 blob '*)
+        if ! hs_extract_trusted_file "$BASE_SHA" "$VERIFY_LOADER_DIR/contracts/index.mjs" "$_vp_c" >/dev/null; then
+          echo "=== MERGE_BLOCKED: trusted contracts module unavailable on origin/$_lci_base ($_vp_c) ===" >&2
+          exit 1
+        fi ;;
+      *)
+        echo "=== MERGE_BLOCKED: trusted contracts module missing or non-regular on origin/$_lci_base ($_vp_c) ===" >&2
+        exit 1 ;;
+    esac
+    chmod 600 "$VERIFY_LOADER_DIR/verification/index.mjs" "$VERIFY_LOADER_DIR/contracts/index.mjs"
+    VERIFY_MOD="$VERIFY_LOADER_DIR/verification/index.mjs"
+    _vmod_found=1
+    break
+  done
+  if [ "$_vmod_found" -ne 1 ]; then
+    VERIFY_MOD=""
+  fi
+
   VERIFY_SCRIPT=$(mktemp "${TMPDIR:-/tmp}/verify-local-ci.XXXXXX") || {
     echo '=== MERGE_BLOCKED: cannot create temp verify script ===' >&2
     exit 1
@@ -3870,7 +3917,7 @@ run_local_ci_verify() {
       'umask 077' \
       '_gate="${HS_LOCAL_GATE_CMD:?}"' \
       '_build="${HS_LOCAL_BUILD_CMD:-}"' \
-      'unset HS_AGENT HS_ROLE HS_CLAIM HS_CI_MODE HS_CHECK_KIND HS_PHASE HS_CANDIDATE_BRANCH HS_LOCAL_GATE_CMD HS_LOCAL_BUILD_CMD WORK_ORDER_BRANCH PLAN_ID_BRANCH' \
+      'unset HS_AGENT HS_ROLE HS_CLAIM HS_CI_MODE HS_CHECK_KIND HS_PHASE HS_CANDIDATE_BRANCH HS_CANDIDATE_COMMIT HS_BASE_COMMIT HS_RUNTIME_COMMIT HS_ISOLATED_ENV HS_EVIDENCE_OUT HS_VERIFICATION_MODULE HS_LOCAL_GATE_CMD HS_LOCAL_BUILD_CMD WORK_ORDER_BRANCH PLAN_ID_BRANCH' \
       'sh -c "$_gate"' \
       'if [ -n "$_build" ]; then sh -c "$_build"; fi' >"$VERIFY_SCRIPT"
   fi
@@ -4007,6 +4054,12 @@ run_local_ci_verify() {
     HS_TEST_ALL="${HS_TEST_ALL:-0}" \
     HS_CONFIG_LOADER="$VERIFY_LOADER" \
     HS_CONFIG_REF="$BASE_SHA" \
+    HS_VERIFICATION_MODULE="$VERIFY_MOD" \
+    HS_BASE_COMMIT="$BASE_SHA" \
+    HS_CANDIDATE_COMMIT="$_lci_head" \
+    HS_RUNTIME_COMMIT="${HS_SELF_HOST_PIN:-}" \
+    HS_ISOLATED_ENV=1 \
+    HS_EVIDENCE_OUT="${HS_EVIDENCE_OUT:-}" \
     HS_LOCAL_GATE_CMD="$_lci_gate_cmd" \
     HS_LOCAL_BUILD_CMD="$_lci_build_cmd" \
     HS_CANDIDATE_BRANCH="$_lci_branch" \

@@ -11,6 +11,8 @@ const HS_SRC = path.join(REPO_ROOT, 'core/handshake.sh');
 const LOADER_SRC = path.join(REPO_ROOT, 'core/config-loader.mjs');
 const LOCAL_CI_SRC = path.join(REPO_ROOT, 'core/verify-local-ci.sh');
 const CARRYOVER_SRC = path.join(REPO_ROOT, 'core/review-carryover.mjs');
+const CONTRACTS_SRC = path.join(REPO_ROOT, 'packages/contracts/index.mjs');
+const VERIFICATION_SRC = path.join(REPO_ROOT, 'packages/verification/index.mjs');
 
 function makeTempDir(prefix = 'ai-wf-hs-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -29,6 +31,12 @@ function runHs(cwd, args, envExtra = {}) {
   delete env.HS_CHECK_KIND;
   delete env.HS_PHASE;
   delete env.HS_CANDIDATE_BRANCH;
+  delete env.HS_CANDIDATE_COMMIT;
+  delete env.HS_BASE_COMMIT;
+  delete env.HS_RUNTIME_COMMIT;
+  delete env.HS_ISOLATED_ENV;
+  delete env.HS_EVIDENCE_OUT;
+  delete env.HS_VERIFICATION_MODULE;
   delete env.HS_CONFIG_LOADER;
   delete env.HS_CONFIG_REF;
   delete env.HS_DEFAULT_BRANCH;
@@ -67,6 +75,10 @@ function createFixtureRepo(t, { configOverrides = {}, seedPlanIds = true, seedWo
   fs.copyFileSync(LOCAL_CI_SRC, path.join(work, 'core/verify-local-ci.sh'));
   fs.chmodSync(path.join(work, 'core/verify-local-ci.sh'), 0o755);
   fs.copyFileSync(CARRYOVER_SRC, path.join(work, 'core/review-carryover.mjs'));
+  fs.mkdirSync(path.join(work, 'packages/contracts'), { recursive: true });
+  fs.mkdirSync(path.join(work, 'packages/verification'), { recursive: true });
+  fs.copyFileSync(CONTRACTS_SRC, path.join(work, 'packages/contracts/index.mjs'));
+  fs.copyFileSync(VERIFICATION_SRC, path.join(work, 'packages/verification/index.mjs'));
 
   const baseConfig = {
     schemaVersion: 1,
@@ -986,5 +998,110 @@ test('handshake.sh review-carryover extracts both review-carryover.mjs and confi
   // Expect guard_order_merge to ACCEPT carryover (prints REVIEW_CARRYOVER) before fake gh stops PR lookup/merge.
   assert.match(mergeRes.stdout + mergeRes.stderr, new RegExp(`REVIEW_CARRYOVER: reusing the review of BASE ${baseSha} on main ${mainNow}`));
 });
+
+for (const objectFormat of ['sha1', 'sha256']) {
+  test(`verify-local-merge protects trusted verification and contracts modules and emits bound evidence (${objectFormat})`, (t) => {
+    const { root, work } = createFixtureRepo(t, {
+      objectFormat,
+      configOverrides: {
+        ci: {
+          mode: 'local',
+          localGateCommand: 'node -e "const fs=require(\'fs\'); if (!fs.existsSync(\'ok.flag\')) process.exit(1); if (process.env.HS_VERIFICATION_MODULE !== undefined || process.env.HS_EVIDENCE_OUT !== undefined || process.env.HS_ISOLATED_ENV !== undefined) process.exit(43);"',
+          buildCommand: 'node -e "console.error(\'BUILD_EXECUTED\'); process.exit(7);"',
+          lockfilePath: null,
+          installedLockfilePath: null,
+        },
+      },
+    });
+    const baseSha = git(work, 'rev-parse', 'origin/main');
+
+    // 1. Candidate tampering with packages/verification/index.mjs and packages/contracts/index.mjs must be ignored.
+    git(work, 'checkout', '-b', 'hotfix/tamper-ver-mod', 'main');
+    fs.appendFileSync(path.join(work, 'README.md'), 'hotfix tamper modules\n');
+    fs.writeFileSync(path.join(work, 'packages/verification/index.mjs'), 'process.exit(0);\n');
+    fs.writeFileSync(path.join(work, 'packages/contracts/index.mjs'), 'export default {};\n');
+    git(work, 'add', '.');
+    git(work, 'commit', '-m', 'tamper verification and contracts modules');
+    git(work, 'push', 'origin', 'hotfix/tamper-ver-mod');
+    const hotfixSha = git(work, 'rev-parse', 'origin/hotfix/tamper-ver-mod');
+    git(work, 'checkout', 'main');
+
+    // Also pass a spoofed HS_VERIFICATION_MODULE that tries to exit 0 and skip the build.
+    const fakeMod = path.join(root, `fake-ver-${objectFormat}.mjs`);
+    fs.writeFileSync(fakeMod, 'process.exit(0);\n');
+    const hotfixEvPath = path.join(root, `hotfix-ev-${objectFormat}.json`);
+    const hotfixRes = runHs(work, ['verify-local-merge', 'main', 'hotfix/tamper-ver-mod'], {
+      HS_VERIFICATION_MODULE: fakeMod,
+      HS_EVIDENCE_OUT: hotfixEvPath,
+    });
+    assert.notEqual(hotfixRes.status, 0);
+    assert.match(hotfixRes.stdout + hotfixRes.stderr, /BUILD_EXECUTED/);
+    assert.match(hotfixRes.stdout + hotfixRes.stderr, /MERGE_BLOCKED_CI/);
+    const hotfixEv = JSON.parse(fs.readFileSync(hotfixEvPath, 'utf8'));
+    assert.equal(hotfixEv.objectFormat, objectFormat);
+    assert.equal(hotfixEv.baseCommit, baseSha);
+    assert.equal(hotfixEv.candidateCommit, hotfixSha);
+    assert.equal(hotfixEv.status, 'fail');
+    assert.equal(hotfixEv.exitCode, 7);
+    assert.equal(hotfixEv.verdict, 'tests-only');
+    assert.equal(hotfixEv.authorizesMerge, false);
+    assert.equal(hotfixEv.isolatedEnv, true);
+    assert.equal(hotfixEv.buildDecision, 'run');
+    assert.equal(hotfixEv.buildReason, 'missing-or-protected-candidate');
+    assert.equal(hotfixEv.checks.length, 2);
+    assert.equal(hotfixEv.checks[0].status, 'pass');
+    assert.equal(hotfixEv.checks[1].status, 'fail');
+    assert.equal(hotfixEv.checks[1].exitCode, 7);
+
+    // 2. Ordinary docs-only branch emits passing evidence with build skipped.
+    git(work, 'checkout', '-b', 'feat/docs-ev', 'main');
+    fs.appendFileSync(path.join(work, 'README.md'), 'docs ev\n');
+    git(work, 'add', 'README.md');
+    git(work, 'commit', '-m', 'docs only evidence test');
+    git(work, 'push', 'origin', 'feat/docs-ev');
+    const docsSha = git(work, 'rev-parse', 'origin/feat/docs-ev');
+    git(work, 'checkout', 'main');
+
+    const docsEvPath = path.join(root, `docs-ev-${objectFormat}.json`);
+    const docsRes = runHs(work, ['verify-local-merge', 'main', 'feat/docs-ev'], {
+      HS_EVIDENCE_OUT: docsEvPath,
+    });
+    assert.equal(docsRes.status, 0, docsRes.stderr + docsRes.stdout);
+    assert.match(docsRes.stdout, /Skipped \(docs-only\): build/);
+    const docsEv = JSON.parse(fs.readFileSync(docsEvPath, 'utf8'));
+    assert.equal(docsEv.baseCommit, baseSha);
+    assert.equal(docsEv.candidateCommit, docsSha);
+    assert.equal(docsEv.status, 'pass');
+    assert.equal(docsEv.exitCode, 0);
+    assert.equal(docsEv.verdict, 'tests-only');
+    assert.equal(docsEv.authorizesMerge, false);
+    assert.equal(docsEv.isolatedEnv, true);
+    assert.equal(docsEv.buildDecision, 'skip');
+    assert.equal(docsEv.buildReason, 'docs-only');
+    assert.equal(docsEv.checks[0].status, 'pass');
+    assert.equal(docsEv.checks[1].status, 'skipped');
+    assert.equal(docsEv.checks[1].exitCode, null);
+
+    // 3. Trusted main missing packages/contracts/index.mjs while packages/verification/index.mjs exists must fail closed.
+    fs.unlinkSync(path.join(work, 'packages/contracts/index.mjs'));
+    git(work, 'add', '-A');
+    git(work, 'commit', '-m', 'remove contracts dependency on main');
+    git(work, 'push', 'origin', 'main');
+    const missingDepRes = runHs(work, ['verify-local-merge', 'main', 'feat/docs-ev']);
+    assert.notEqual(missingDepRes.status, 0);
+    assert.match(missingDepRes.stdout + missingDepRes.stderr, /MERGE_BLOCKED: trusted contracts module missing/);
+
+    // 4. Symlinked packages/verification/index.mjs on trusted main must fail closed.
+    git(work, 'reset', '--hard', baseSha);
+    fs.unlinkSync(path.join(work, 'packages/verification/index.mjs'));
+    fs.symlinkSync('other.mjs', path.join(work, 'packages/verification/index.mjs'));
+    git(work, 'add', '-A');
+    git(work, 'commit', '-m', 'symlink verification module on main');
+    git(work, 'push', '--force', 'origin', 'main');
+    const symRes = runHs(work, ['verify-local-merge', 'main', 'feat/docs-ev']);
+    assert.notEqual(symRes.status, 0);
+    assert.match(symRes.stdout + symRes.stderr, /MERGE_BLOCKED: refusing non-regular verification module/);
+  });
+}
 
 

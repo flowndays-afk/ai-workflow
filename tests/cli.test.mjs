@@ -103,6 +103,8 @@ for (const objectFormat of ['sha1', 'sha256']) {
       'scripts/collab/handshake.sh',
       'scripts/collab/verify-local-ci.sh',
       'scripts/collab/config-loader.mjs',
+      'scripts/collab/contracts/index.mjs',
+      'scripts/collab/verification/index.mjs',
       'scripts/collab/sync-agent-skills.mjs',
       'ops/agent-skills/registry.json',
       'ops/agent-skills/core/git-handshake/scripts/handshake.sh',
@@ -738,6 +740,20 @@ for (const objectFormat of ['sha1', 'sha256']) {
     fs.writeFileSync(verifyScriptPath, verifyScriptBuf);
     fs.chmodSync(verifyScriptPath, 0o755);
     restoreLock();
+
+    for (const relMod of ['scripts/collab/verification/index.mjs', 'scripts/collab/contracts/index.mjs']) {
+      const modPath = path.join(repoDir, relMod);
+      const modBuf = fs.readFileSync(modPath);
+      fs.unlinkSync(modPath);
+      writeLock((l) => { delete l.managedFiles[relMod]; });
+      const missingModRes = runCli(['sync', '--cwd', repoDir, '--source', srcDir, '--pin', 'v0.1.0', '--check', '--json']);
+      assert.equal(missingModRes.status, 1, relMod);
+      const missingModJson = JSON.parse(missingModRes.stdout);
+      assert.match(missingModJson.integrityProblems.join('\n'), new RegExp(`Missing mandatory managed file entry in lockfile: ${relMod.replaceAll('/', '\\/').replaceAll('.', '\\.')}`));
+      fs.writeFileSync(modPath, modBuf);
+      fs.chmodSync(modPath, 0o644);
+      restoreLock();
+    }
 
     // 2. Empty managedFiles map.
     writeLock((l) => { l.managedFiles = {}; });
@@ -1556,15 +1572,15 @@ test('cli modules list and doctor verify local layout, legacy v0.1 host compatib
   const localText = runCli(['modules', 'list', '--cwd', REPO_ROOT]);
   assert.equal(localText.status, 0, localText.stderr || localText.stdout);
   assert.match(localText.stdout, /Layout: local \(packages\/registry\/manifest\.json\)/);
-  assert.match(localText.stdout, /Load order: contracts -> registry/);
-  assert.match(localText.stdout, /MODULES_OK \(2 module\(s\), local layout\)/);
+  assert.match(localText.stdout, /Load order: contracts -> registry -> verification/);
+  assert.match(localText.stdout, /MODULES_OK \(3 module\(s\), local layout\)/);
 
   const localJson = runCli(['modules', 'list', '--cwd', REPO_ROOT, '--layout', 'local', '--json']);
   assert.equal(localJson.status, 0, localJson.stderr || localJson.stdout);
   const parsedLocal = JSON.parse(localJson.stdout);
   assert.equal(parsedLocal.ok, true);
   assert.equal(parsedLocal.layout, 'local');
-  assert.deepEqual(parsedLocal.loadOrder, ['contracts', 'registry']);
+  assert.deepEqual(parsedLocal.loadOrder, ['contracts', 'registry', 'verification']);
 
   // 2. Help output documents modules list; unknown subcommands and unsafe --manifest fail closed.
   const helpRes = runCli(['--help']);
@@ -1695,5 +1711,112 @@ test('cli doctor keeps healthy v0.1 hosts readable despite host packages/ files,
   assert.equal(poisonCheck?.status, 'fail');
   assert.match(poisonCheck.details.join('\n'), /SYMLINK_FORBIDDEN/);
 });
+
+for (const objectFormat of ['sha1', 'sha256']) {
+  test(`cli supports pre-module pins, doctor on intact older installs, rollback, and fails closed on incomplete new sources (${objectFormat})`, (t) => {
+    const tmpBase = makeTempDir(`aiwf-premod-${objectFormat}-`);
+    t.after(() => fs.rmSync(tmpBase, { recursive: true, force: true }));
+
+    // Build a synthetic source repo with commit 1 = pre-module (no verification/contracts) and commit 2 = current.
+    const srcDir = path.join(tmpBase, 'src');
+    fs.cpSync(REPO_ROOT, srcDir, {
+      recursive: true,
+      filter: (p) => path.basename(p) !== '.git',
+    });
+    fs.rmSync(path.join(srcDir, 'packages/verification'), { recursive: true, force: true });
+    fs.rmSync(path.join(srcDir, 'packages/contracts'), { recursive: true, force: true });
+    const preManifestPath = path.join(srcDir, 'packages/registry/manifest.json');
+    const preManifest = JSON.parse(fs.readFileSync(preManifestPath, 'utf8'));
+    preManifest.modules = preManifest.modules.filter((m) => m.name !== 'verification');
+    fs.writeFileSync(preManifestPath, `${JSON.stringify(preManifest, null, 2)}\n`);
+    fs.writeFileSync(path.join(srcDir, 'core/verify-local-ci.sh'), '#!/bin/sh\nset -eu\necho "legacy verifier"\n');
+    fs.chmodSync(path.join(srcDir, 'core/verify-local-ci.sh'), 0o755);
+
+    execFileSync('git', ['init', '-b', 'main', `--object-format=${objectFormat}`, srcDir], { stdio: 'ignore' });
+    execFileSync('git', ['-C', srcDir, 'config', 'user.name', 'Source Fixture']);
+    execFileSync('git', ['-C', srcDir, 'config', 'user.email', 'source@example.com']);
+    execFileSync('git', ['-C', srcDir, 'add', '.']);
+    execFileSync('git', ['-C', srcDir, 'commit', '-m', 'pre-module release'], { stdio: 'ignore' });
+    execFileSync('git', ['-C', srcDir, 'tag', 'v0.1-premod']);
+    const preCommit = execFileSync('git', ['-C', srcDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+
+    // Commit 2: add verification & contracts modules and new verify-local-ci.sh.
+    fs.cpSync(path.join(REPO_ROOT, 'packages/contracts'), path.join(srcDir, 'packages/contracts'), { recursive: true });
+    fs.cpSync(path.join(REPO_ROOT, 'packages/verification'), path.join(srcDir, 'packages/verification'), { recursive: true });
+    fs.copyFileSync(path.join(REPO_ROOT, 'packages/registry/manifest.json'), preManifestPath);
+    fs.copyFileSync(path.join(REPO_ROOT, 'core/verify-local-ci.sh'), path.join(srcDir, 'core/verify-local-ci.sh'));
+    fs.chmodSync(path.join(srcDir, 'core/verify-local-ci.sh'), 0o755);
+    execFileSync('git', ['-C', srcDir, 'add', '.']);
+    execFileSync('git', ['-C', srcDir, 'commit', '-m', 'with verification module'], { stdio: 'ignore' });
+    execFileSync('git', ['-C', srcDir, 'tag', 'v0.2-ver']);
+
+    const hostDir = path.join(tmpBase, 'host');
+    fs.mkdirSync(hostDir, { recursive: true });
+    initGitRepo(hostDir, objectFormat);
+
+    // 1. Install pre-module pin cleanly (no contracts/verification vendored).
+    const initPre = runCli(['init', '--cwd', hostDir, '--source', srcDir, '--pin', preCommit]);
+    assert.equal(initPre.status, 0, initPre.stderr || initPre.stdout);
+    assert.equal(fs.existsSync(path.join(hostDir, 'scripts/collab/verification/index.mjs')), false);
+    assert.equal(fs.existsSync(path.join(hostDir, 'scripts/collab/contracts/index.mjs')), false);
+
+    // 2. doctor and sync --check both pass on the intact pre-module install.
+    const docPre = runCli(['doctor', '--cwd', hostDir, '--json']);
+    assert.equal(docPre.status, 0, docPre.stdout || docPre.stderr);
+    assert.equal(JSON.parse(docPre.stdout).ok, true);
+    const checkPre = runCli(['sync', '--cwd', hostDir, '--source', srcDir, '--pin', preCommit, '--check']);
+    assert.equal(checkPre.status, 0, checkPre.stderr || checkPre.stdout);
+
+    // 3. sync --check against the newer source classifies missing new modules as version mismatch, not corruption.
+    const checkUpgrade = runCli(['sync', '--cwd', hostDir, '--source', srcDir, '--pin', 'v0.2-ver', '--check', '--json']);
+    assert.equal(checkUpgrade.status, 1);
+    const upgradeJson = JSON.parse(checkUpgrade.stdout);
+    assert.equal(upgradeJson.integrityProblems.length, 0, upgradeJson.integrityProblems.join('\n'));
+    assert.ok(upgradeJson.versionMismatches.length > 0);
+
+    // 4. Upgrade to v0.2-ver installs both verification and contracts modules.
+    const upRes = runCli(['sync', '--cwd', hostDir, '--source', srcDir, '--pin', 'v0.2-ver']);
+    assert.equal(upRes.status, 0, upRes.stderr || upRes.stdout);
+    assert.equal(fs.existsSync(path.join(hostDir, 'scripts/collab/verification/index.mjs')), true);
+    assert.equal(fs.existsSync(path.join(hostDir, 'scripts/collab/contracts/index.mjs')), true);
+    assert.equal(runCli(['doctor', '--cwd', hostDir]).status, 0);
+
+    // 5. Removing verification module AND its lock entry on the new install still fails doctor (verify-local-ci.sh marker).
+    const lockPath = path.join(hostDir, '.collab/ai-workflow.lock.json');
+    const savedLock = fs.readFileSync(lockPath, 'utf8');
+    const verPath = path.join(hostDir, 'scripts/collab/verification/index.mjs');
+    const savedVer = fs.readFileSync(verPath);
+    fs.unlinkSync(verPath);
+    const tamperedLock = JSON.parse(savedLock);
+    delete tamperedLock.managedFiles['scripts/collab/verification/index.mjs'];
+    fs.writeFileSync(lockPath, `${JSON.stringify(tamperedLock, null, 2)}\n`);
+    const docTamper = JSON.parse(runCli(['doctor', '--cwd', hostDir, '--json']).stdout);
+    assert.equal(docTamper.checks.find((c) => c.id === 'lockfile.integrity').status, 'fail');
+    fs.writeFileSync(verPath, savedVer);
+    fs.writeFileSync(lockPath, savedLock);
+
+    // 6. Rollback to pre-module pin succeeds cleanly, drops verification/contracts from lockfile (leaving unmanaged copies per [4-F1]), and doctor passes.
+    const rbRes = runCli(['sync', '--cwd', hostDir, '--source', srcDir, '--pin', preCommit]);
+    assert.equal(rbRes.status, 0, rbRes.stderr || rbRes.stdout);
+    const rbLock = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+    assert.equal(Object.prototype.hasOwnProperty.call(rbLock.managedFiles, 'scripts/collab/verification/index.mjs'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(rbLock.managedFiles, 'scripts/collab/contracts/index.mjs'), false);
+    assert.equal(runCli(['doctor', '--cwd', hostDir]).status, 0);
+
+    // 7. A new source that references verification/index.mjs (or registers verification) while missing contracts/index.mjs fails closed.
+    const brokenSrc = path.join(tmpBase, 'broken-src');
+    fs.cpSync(REPO_ROOT, brokenSrc, {
+      recursive: true,
+      filter: (p) => path.basename(p) !== '.git',
+    });
+    fs.rmSync(path.join(brokenSrc, 'packages/contracts/index.mjs'));
+    const brokenHost = path.join(tmpBase, 'broken-host');
+    fs.mkdirSync(brokenHost, { recursive: true });
+    initGitRepo(brokenHost, objectFormat);
+    const brokenRes = runCli(['init', '--cwd', brokenHost, '--source', brokenSrc]);
+    assert.equal(brokenRes.status, 1);
+    assert.match(brokenRes.stderr, /Missing package module in source: packages\/contracts\/index\.mjs/);
+  });
+}
 
 

@@ -64,6 +64,35 @@
           "executable": false
         }
       ]
+    },
+    {
+      "name": "verification",
+      "version": "1.0.0",
+      "contractVersion": "1.0.0",
+      "description": "Pure verification gate planner, policy/check binder, and evidence normalizer behind the existing CLI.",
+      "entrypoint": "packages/verification/index.mjs",
+      "vendoredEntrypoint": "scripts/collab/verification/index.mjs",
+      "dependencies": [
+        {
+          "name": "contracts",
+          "contractMajor": 1,
+          "minVersion": "1.0.0"
+        }
+      ],
+      "files": [
+        {
+          "path": "packages/verification/README.md",
+          "vendoredPath": "scripts/collab/verification/README.md",
+          "sha256": "091ae037cc114a47d96c93152abe5dba57c3e12dd04ecb8a7026c39c405a1733",
+          "executable": false
+        },
+        {
+          "path": "packages/verification/index.mjs",
+          "vendoredPath": "scripts/collab/verification/index.mjs",
+          "sha256": "5a19c26662ad592835c6c5f359e4af9d18e9315afb088d75e3a617c881bca0c3",
+          "executable": false
+        }
+      ]
     }
   ]
 }

@@ -63,6 +63,11 @@ const COMPANION_MJS_SCRIPTS = Object.freeze([
   'order-dashboard.mjs',
 ]);
 
+const COMPANION_PACKAGE_FILES = Object.freeze([
+  ['packages/contracts/index.mjs', 'contracts/index.mjs'],
+  ['packages/verification/index.mjs', 'verification/index.mjs'],
+]);
+
 const TEMPLATE_FILES = Object.freeze([
   ['templates/AGENTS.md', 'AGENTS.md'],
   ['templates/CLAUDE.md', 'CLAUDE.md'],
@@ -391,7 +396,61 @@ function readExistingLock(cwd) {
   return state.state === 'ok' ? state.lock : null;
 }
 
-function getMandatoryManagedPaths({ sourceRoot, includeFactories }) {
+function sourceUsesVerificationModules(sourceDir) {
+  try {
+    fs.lstatSync(path.join(sourceDir, 'packages/verification/index.mjs'));
+    return true;
+  } catch {
+    // Check manifest and verify-local-ci.sh markers below.
+  }
+  const manifestPath = path.join(sourceDir, 'packages/registry/manifest.json');
+  try {
+    const lst = fs.lstatSync(manifestPath);
+    if (lst.isFile() && !lst.isSymbolicLink()) {
+      const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      if (Array.isArray(manifest?.modules) && manifest.modules.some((m) => m && m.name === 'verification')) {
+        return true;
+      }
+    }
+  } catch {
+    // Missing or unreadable manifest handled by modules list / doctor.
+  }
+  const verifyScript = path.join(sourceDir, 'core/verify-local-ci.sh');
+  try {
+    const lst = fs.lstatSync(verifyScript);
+    if (lst.isFile() && !lst.isSymbolicLink()) {
+      if (fs.readFileSync(verifyScript, 'utf8').includes('verification/index.mjs')) {
+        return true;
+      }
+    }
+  } catch {
+    // Missing core/verify-local-ci.sh handled by buildManagedEntries.
+  }
+  return false;
+}
+
+function hostRequiresVerificationModules(rootDir, lockedFiles) {
+  if (isPlainObject(lockedFiles)) {
+    for (const [, destRel] of COMPANION_PACKAGE_FILES) {
+      if (Object.prototype.hasOwnProperty.call(lockedFiles, `${SCRIPTS_DIR_RELPATH}/${destRel}`)) {
+        return true;
+      }
+    }
+  }
+  const verifyStat = lstatNoSymlinkAncestors(rootDir, `${SCRIPTS_DIR_RELPATH}/verify-local-ci.sh`);
+  if (verifyStat.state === 'exists' && verifyStat.lst.isFile()) {
+    try {
+      if (fs.readFileSync(verifyStat.abs, 'utf8').includes('verification/index.mjs')) {
+        return true;
+      }
+    } catch {
+      // Unreadable script reported by integrity check.
+    }
+  }
+  return false;
+}
+
+function getMandatoryManagedPaths({ sourceRoot, includeFactories, includeVerificationModules = false }) {
   const paths = [
     SCHEMA_RELPATH,
     ...COMPANION_SHELL_SCRIPTS.map((name) => `${SCRIPTS_DIR_RELPATH}/${name}`),
@@ -399,6 +458,9 @@ function getMandatoryManagedPaths({ sourceRoot, includeFactories }) {
     `${sourceRoot}/core/git-handshake/scripts/handshake.sh`,
     `${sourceRoot}/core/git-handshake/scripts/config-loader.mjs`,
   ];
+  if (includeVerificationModules) {
+    paths.push(...COMPANION_PACKAGE_FILES.map(([, dest]) => `${SCRIPTS_DIR_RELPATH}/${dest}`));
+  }
   if (includeFactories) {
     paths.push(
       `${sourceRoot}/factories/review-factory/scripts/scan.sh`,
@@ -714,7 +776,13 @@ function validateLockfileIntegrity({
       const reportedMissing = new Set();
       const mandatoryRoot = validSourceRoot ? lock.sourceRoot : (expectedSourceRoot || 'ops/agent-skills');
       const mandatoryFactories = validIncludeFactories ? lock.includeFactories : false;
-      for (const mandPath of getMandatoryManagedPaths({ sourceRoot: mandatoryRoot, includeFactories: mandatoryFactories })) {
+      const expectedRequireVer = Array.isArray(expectedEntries) && expectedEntries.some(
+        (e) => e.destRel === `${SCRIPTS_DIR_RELPATH}/verification/index.mjs` || e.destRel === `${SCRIPTS_DIR_RELPATH}/contracts/index.mjs`,
+      );
+      const includeVerificationModules = enforceExpectedSet && !hasContentVersionDiff && Array.isArray(expectedEntries)
+        ? expectedRequireVer
+        : hostRequiresVerificationModules(rootDir, lockedFiles);
+      for (const mandPath of getMandatoryManagedPaths({ sourceRoot: mandatoryRoot, includeFactories: mandatoryFactories, includeVerificationModules })) {
         if (!lockedMap.has(mandPath)) {
           const mandStat = lstatNoSymlinkAncestors(rootDir, mandPath);
           const diskNote = mandStat.state === 'missing' ? ' (also missing on disk)' : '';
@@ -930,6 +998,13 @@ function buildManagedPlan({ sourceDir, sourceRoot, includeFactories }) {
     const src = path.join(sourceDir, 'core', name);
     if (!fs.existsSync(src)) throw new Error(`Missing core module in source: core/${name}`);
     add(`${SCRIPTS_DIR_RELPATH}/${name}`, src, false);
+  }
+  if (sourceUsesVerificationModules(sourceDir)) {
+    for (const [srcRel, destRel] of COMPANION_PACKAGE_FILES) {
+      const src = path.join(sourceDir, srcRel);
+      if (!fs.existsSync(src)) throw new Error(`Missing package module in source: ${srcRel}`);
+      add(`${SCRIPTS_DIR_RELPATH}/${destRel}`, src, false);
+    }
   }
 
   // Canonical handshake + loader inside git-handshake skill mirror so both
