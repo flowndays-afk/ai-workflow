@@ -276,24 +276,63 @@ export function validateHandshakeSignal(signal) {
   let mergeDirective = null;
   let deployDirective = null;
 
-  if (kind === 'FIX' || kind === 'PASS' || kind === 'MINOR_FIX') {
+  const isPresent = (value) => value !== null && value !== undefined;
+
+  if (kind === 'PASS') {
     readySha = requireOid(signal.readySha, 'readySha', fmt);
     baseSha = requireOid(signal.baseSha, 'baseSha', fmt);
     reviewerAgent = requireActor(signal.reviewerAgent, 'reviewerAgent');
     mergeDirective = requireEnum(signal.mergeDirective, MERGE_DIRECTIVES, 'mergeDirective');
     deployDirective = requireNonEmptyString(signal.deployDirective, 'deployDirective');
+  } else if (kind === 'FIX' || kind === 'MINOR_FIX') {
+    const bindingFields = [
+      ['readySha', signal.readySha],
+      ['baseSha', signal.baseSha],
+      ['reviewerAgent', signal.reviewerAgent],
+      ['mergeDirective', signal.mergeDirective],
+      ['deployDirective', signal.deployDirective],
+    ];
+    const presentFields = bindingFields.filter(([, value]) => isPresent(value));
+    if (presentFields.length > 0) {
+      // Validate every present field first so malformed values keep their specific error code.
+      if (isPresent(signal.readySha)) {
+        readySha = requireOid(signal.readySha, 'readySha', fmt);
+      }
+      if (isPresent(signal.baseSha)) {
+        baseSha = requireOid(signal.baseSha, 'baseSha', fmt);
+      }
+      if (isPresent(signal.reviewerAgent)) {
+        reviewerAgent = requireActor(signal.reviewerAgent, 'reviewerAgent');
+      }
+      if (isPresent(signal.mergeDirective)) {
+        mergeDirective = requireEnum(signal.mergeDirective, MERGE_DIRECTIVES, 'mergeDirective');
+      }
+      if (isPresent(signal.deployDirective)) {
+        deployDirective = requireNonEmptyString(signal.deployDirective, 'deployDirective');
+      }
+      const missingFields = bindingFields
+        .filter(([, value]) => !isPresent(value))
+        .map(([name]) => name);
+      if (missingFields.length > 0) {
+        fail(
+          'INVALID_BINDING',
+          `${kind} signal bindings must be either all present or all absent (missing: ${missingFields.join(', ')})`,
+          missingFields[0],
+        );
+      }
+    }
   } else {
-    if (signal.readySha !== null && signal.readySha !== undefined) {
+    if (isPresent(signal.readySha)) {
       readySha = requireOid(signal.readySha, 'readySha', fmt);
     }
-    if (signal.baseSha !== null && signal.baseSha !== undefined) {
+    if (isPresent(signal.baseSha)) {
       baseSha = requireOid(signal.baseSha, 'baseSha', fmt);
     }
     reviewerAgent = requireActor(signal.reviewerAgent, 'reviewerAgent', { nullable: true });
-    if (signal.mergeDirective !== null && signal.mergeDirective !== undefined) {
+    if (isPresent(signal.mergeDirective)) {
       mergeDirective = requireEnum(signal.mergeDirective, MERGE_DIRECTIVES, 'mergeDirective');
     }
-    if (signal.deployDirective !== null && signal.deployDirective !== undefined) {
+    if (isPresent(signal.deployDirective)) {
       deployDirective = requireNonEmptyString(signal.deployDirective, 'deployDirective');
     }
   }

@@ -12,6 +12,7 @@ export const LOCAL_CI_SRC = path.join(REPO_ROOT, 'core/verify-local-ci.sh');
 export const CARRYOVER_SRC = path.join(REPO_ROOT, 'core/review-carryover.mjs');
 export const CONTRACTS_SRC = path.join(REPO_ROOT, 'packages/contracts/index.mjs');
 export const VERIFICATION_SRC = path.join(REPO_ROOT, 'packages/verification/index.mjs');
+export const HANDSHAKE_SRC = path.join(REPO_ROOT, 'packages/handshake/index.mjs');
 
 export function makeTempDir(prefix = 'ai-wf-gov-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -89,8 +90,10 @@ export function createFixtureRepo(t, {
   fs.copyFileSync(CARRYOVER_SRC, path.join(work, 'core/review-carryover.mjs'));
   fs.mkdirSync(path.join(work, 'packages/contracts'), { recursive: true });
   fs.mkdirSync(path.join(work, 'packages/verification'), { recursive: true });
+  fs.mkdirSync(path.join(work, 'packages/handshake'), { recursive: true });
   fs.copyFileSync(CONTRACTS_SRC, path.join(work, 'packages/contracts/index.mjs'));
   fs.copyFileSync(VERIFICATION_SRC, path.join(work, 'packages/verification/index.mjs'));
+  fs.copyFileSync(HANDSHAKE_SRC, path.join(work, 'packages/handshake/index.mjs'));
 
   const baseConfig = {
     schemaVersion: 1,

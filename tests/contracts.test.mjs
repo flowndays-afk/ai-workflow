@@ -662,3 +662,185 @@ test('syntax-check checks every .mjs file under packages/ ([7-F7])', (t) => {
     assert.notEqual(res.status, 0, `syntax-check must fail when ${rel} is broken`);
   }
 });
+
+for (const objectFormat of ['sha1', 'sha256']) {
+  test(`Option B [7-N1]: minimal FIX and standalone MINOR_FIX accept 0 or 5 bindings; PASS keeps all 5 mandatory (${objectFormat})`, () => {
+    const valid = makeValidFixtures(objectFormat);
+    const oids = SAMPLE_OIDS[objectFormat];
+    const otherFmt = objectFormat === 'sha256' ? 'sha1' : 'sha256';
+    const ts = '2026-12-27T18:00:00Z';
+    const fullBindings = {
+      readySha: oids.ready,
+      baseSha: oids.base,
+      reviewerAgent: 'claude',
+      mergeDirective: 'HOLD',
+      deployDirective: 'NO',
+    };
+    const bindingKeys = Object.keys(fullBindings);
+
+    // 1. Minimal FIX (0 of 5 bindings) accepted and normalized to nulls.
+    const minimalFix = contracts.validateHandshakeSignal({
+      schema: contracts.HANDSHAKE_SIGNAL_SCHEMA,
+      version: contracts.CONTRACT_VERSION,
+      kind: 'FIX',
+      round: 1,
+      branch: 'feat/plan-10-signal-codec',
+      commitSha: oids.pass,
+      summary: 'Minimal legacy FIX (#10)',
+      source: 'commit',
+      createdAt: ts,
+    });
+    for (const key of bindingKeys) {
+      assert.equal(minimalFix[key], null, `minimal FIX ${key}`);
+    }
+    assert.equal(contracts.formatSignalSubject(minimalFix), '[REVIEW:FIX:1] Minimal legacy FIX (#10)');
+
+    // 2. Full FIX (5 of 5 bindings) accepted.
+    const fullFix = contracts.validateHandshakeSignal({
+      ...minimalFix,
+      ...fullBindings,
+    });
+    assert.equal(fullFix.readySha, oids.ready);
+    assert.equal(fullFix.reviewerAgent, 'claude');
+
+    // 3. Standalone MINOR_FIX (0 of 5 bindings) accepted and normalized to nulls.
+    const standaloneMinor = contracts.validateHandshakeSignal({
+      schema: contracts.HANDSHAKE_SIGNAL_SCHEMA,
+      version: contracts.CONTRACT_VERSION,
+      kind: 'MINOR_FIX',
+      round: null,
+      branch: 'feat/plan-12-docs',
+      commitSha: oids.other,
+      summary: 'Standalone typo fix (#12)',
+      source: 'commit',
+      createdAt: ts,
+    });
+    for (const key of bindingKeys) {
+      assert.equal(standaloneMinor[key], null, `standalone MINOR_FIX ${key}`);
+    }
+    assert.equal(contracts.formatSignalSubject(standaloneMinor), '[BUILD:MINOR_FIX] Standalone typo fix (#12)');
+
+    // 4. Full MINOR_FIX (5 of 5 bindings) accepted.
+    const fullMinor = contracts.validateHandshakeSignal({
+      ...standaloneMinor,
+      ...fullBindings,
+      mergeDirective: 'squash',
+    });
+    assert.equal(fullMinor.readySha, oids.ready);
+    assert.equal(fullMinor.mergeDirective, 'squash');
+
+    // 5. Partial bindings (1 of 5 and 4 of 5) fail closed with INVALID_BINDING on both FIX and MINOR_FIX.
+    for (const [label, base] of [['FIX', minimalFix], ['MINOR_FIX', standaloneMinor]]) {
+      for (const key of bindingKeys) {
+        expectContractError(
+          () => contracts.validateHandshakeSignal({ ...base, [key]: fullBindings[key] }),
+          'INVALID_BINDING',
+          `${label} with only ${key}`,
+        );
+        const fourOfFive = { ...base, ...fullBindings };
+        delete fourOfFive[key];
+        expectContractError(
+          () => contracts.validateHandshakeSignal(fourOfFive),
+          'INVALID_BINDING',
+          `${label} missing only ${key}`,
+        );
+      }
+
+      // 6. Malformed single present binding fails closed with its specific error code.
+      expectContractError(
+        () => contracts.validateHandshakeSignal({ ...base, readySha: 'A'.repeat(objectFormat === 'sha256' ? 64 : 40) }),
+        'INVALID_OID',
+        `${label} uppercase readySha`,
+      );
+      expectContractError(
+        () => contracts.validateHandshakeSignal({ ...base, baseSha: SAMPLE_OIDS[otherFmt].base }),
+        'INVALID_BINDING',
+        `${label} mismatched object format baseSha`,
+      );
+      expectContractError(
+        () => contracts.validateHandshakeSignal({ ...base, reviewerAgent: 'Bad Actor' }),
+        'INVALID_FORMAT',
+        `${label} malformed reviewerAgent`,
+      );
+      expectContractError(
+        () => contracts.validateHandshakeSignal({ ...base, mergeDirective: 'rebase' }),
+        'INVALID_STATUS',
+        `${label} invalid mergeDirective`,
+      );
+      expectContractError(
+        () => contracts.validateHandshakeSignal({ ...base, deployDirective: '   ' }),
+        'MISSING_FIELD',
+        `${label} blank deployDirective`,
+      );
+    }
+
+    // 7. PASS strictly requires ALL 5 binding fields.
+    for (const key of bindingKeys) {
+      const incompletePass = { ...valid.passSignalSquash };
+      delete incompletePass[key];
+      const expectedErr = key === 'reviewerAgent' || key === 'deployDirective' || key === 'readySha' || key === 'baseSha'
+        ? 'MISSING_FIELD'
+        : 'INVALID_STATUS';
+      expectContractError(
+        () => contracts.validateHandshakeSignal(incompletePass),
+        expectedErr,
+        `PASS missing ${key}`,
+      );
+      expectContractError(
+        () => contracts.canAuthorizeMerge({
+          order: valid.orderSnapshotAuto,
+          signal: incompletePass,
+          evidence: valid.verificationPass,
+          expectedBaseCommit: oids.base,
+          expectedCandidateCommit: oids.pass,
+          expectedRuntimeCommit: oids.runtime,
+          now: '2026-12-27T18:30:00Z',
+        }),
+        expectedErr,
+        `canAuthorizeMerge PASS missing ${key}`,
+      );
+    }
+
+    // 8. Missing bindings on FIX/MINOR_FIX can never authorize a merge.
+    for (const [label, sig] of [['minimal FIX', minimalFix], ['standalone MINOR_FIX', standaloneMinor]]) {
+      assert.deepEqual(
+        contracts.canAuthorizeMerge({
+          order: valid.orderSnapshotAuto,
+          signal: { ...sig, branch: valid.orderSnapshotAuto.branch },
+          evidence: { ...valid.verificationPass, candidateCommit: sig.commitSha },
+          expectedBaseCommit: oids.base,
+          expectedCandidateCommit: sig.commitSha,
+          expectedRuntimeCommit: oids.runtime,
+          now: '2026-12-27T18:30:00Z',
+        }),
+        { authorized: false, reason: 'missing-independent-review-pass' },
+        label,
+      );
+    }
+
+    // 9. adaptLegacySignal accepts minimal FIX and standalone MINOR_FIX per Option B.
+    const adaptedMinFix = contracts.adaptLegacySignal(
+      { tag: 'REVIEW:FIX:1', summary: 'Fix race', committedAt: ts },
+      { branch: 'feat/plan-10-signal-codec', commitSha: oids.pass },
+    );
+    assert.equal(adaptedMinFix.kind, 'FIX');
+    assert.equal(adaptedMinFix.readySha, null);
+
+    const adaptedStandaloneMinor = contracts.adaptLegacySignal(
+      { tag: 'BUILD:MINOR_FIX', summary: 'Fix typo', committedAt: ts },
+      { branch: 'feat/plan-12-docs', commitSha: oids.other },
+    );
+    assert.equal(adaptedStandaloneMinor.kind, 'MINOR_FIX');
+    assert.equal(adaptedStandaloneMinor.readySha, null);
+
+    // Partial legacy FIX still fails closed.
+    expectContractError(
+      () => contracts.adaptLegacySignal(
+        { tag: 'REVIEW:FIX:1', summary: 'Partial', committedAt: ts, readySha: oids.ready },
+        { branch: 'feat/plan-10-signal-codec', commitSha: oids.pass },
+      ),
+      'INVALID_BINDING',
+      'partial legacy FIX',
+    );
+  });
+}
