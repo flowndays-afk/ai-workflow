@@ -86,7 +86,7 @@ test('packages/handshake exposes explicit public API, respects dependency bounda
   // Manifest registration & compatible diff vs origin/main.
   const listed = listModules({ cwd: REPO_ROOT, layout: 'local', verifyFiles: true });
   assert.equal(listed.ok, true, listed.problems.map((p) => `${p.code}: ${p.message}`).join('\n'));
-  assert.ok(listed.loadOrder.includes('handshake'));
+  assert.deepEqual(listed.loadOrder, ['contracts', 'handshake', 'orders', 'registry', 'verification']);
   const hsMod = listed.modules.find((m) => m.name === 'handshake');
   assert.ok(hsMod);
   assert.equal(hsMod.version, '1.0.0');
@@ -112,10 +112,12 @@ test('packages/handshake exposes explicit public API, respects dependency bounda
     const diff = compareModuleInventories(baseline, listed.manifest);
     assert.equal(diff.ok, true, diff.problems.map((p) => `${p.code}: ${p.message}`).join('\n'));
     assert.equal(diff.compatible, true);
-    assert.ok(
-      diff.unchanged.includes('handshake') || diff.patched.includes('handshake') || diff.added.includes('handshake'),
-      'handshake module must remain present and compatible against origin/main',
-    );
+    const baselineNames = new Set(baseline.modules.map((m) => m.name));
+    const listedNames = listed.manifest.modules.map((m) => m.name).sort();
+    const expectedAdded = listedNames.filter((name) => !baselineNames.has(name));
+    assert.deepEqual([...diff.added].sort(), expectedAdded);
+    const covered = [...diff.unchanged, ...diff.patched, ...diff.added].sort();
+    assert.deepEqual(covered, listedNames);
     assert.deepEqual(diff.majorChanged, []);
     assert.deepEqual(diff.downgraded, []);
     assert.deepEqual(diff.removed, []);

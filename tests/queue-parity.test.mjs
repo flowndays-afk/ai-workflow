@@ -547,7 +547,8 @@ test('symlinked TMPDIR works, and silent/truncated/throwing evaluators fail clos
   };
   const fixture = createParityRepo(t, { orders });
 
-  // 1. Symlinked TMPDIR must behave identically to a real TMPDIR (never fail open as QUEUE_EMPTY).
+  // 1. Symlinked TMPDIR must not cause the orders evaluator to fail open as QUEUE_EMPTY
+  //    (pre-existing config-loader.mjs symlink behavior is tracked separately in [11-N12]).
   const realTmp = path.join(fixture.root, 'real-tmp');
   const linkTmp = path.join(fixture.root, 'link-tmp');
   fs.mkdirSync(realTmp, { recursive: true });
@@ -628,6 +629,20 @@ test('symlinked TMPDIR works, and silent/truncated/throwing evaluators fail clos
   const badCountRes = fixture.run(['order-list']);
   assert.notEqual(badCountRes.status, 0);
   assert.match(badCountRes.stderr, /ORDERS_EVALUATOR_UNAVAILABLE/);
+
+  // 4b. Trusted evaluator emitting 29 columns with a matching sentinel fails closed ([11-N10]).
+  const badColsMod = [
+    'const tipIdx = process.argv.indexOf("--tip");',
+    'const tip = process.argv[tipIdx + 1];',
+    'process.stdout.write(`1\tNEW\t-\t\tCROSS\tOPEN\tOPEN\tOPEN\tOPEN\t-\t-\tvalid\tP1\tP1\tP1\tdeclared\t-\tNONE\tNONE\tNONE\t0\t1\t0\t1\t0\t1\t1\t-\t1\\n__AIWF_ORDERS_SNAP_OK:${tip}:1\\n`);',
+  ].join('\n');
+  fs.writeFileSync(path.join(fixture.work, 'packages/orders/index.mjs'), badColsMod);
+  git(fixture.work, 'add', 'packages/orders/index.mjs');
+  git(fixture.work, 'commit', '-m', '29 column evaluator');
+  git(fixture.work, 'push', 'origin', 'main');
+  const badColsRes = fixture.run(['order-list']);
+  assert.notEqual(badColsRes.status, 0);
+  assert.match(badColsRes.stderr, /ORDERS_EVALUATOR_UNAVAILABLE/);
 
   // 5. Trusted evaluator that throws exits non-zero.
   fs.writeFileSync(path.join(fixture.work, 'packages/orders/index.mjs'), 'throw new Error("BOOM_EVAL");\n');
@@ -717,25 +732,29 @@ for (const objectFormat of ['sha1', 'sha256']) {
   });
 }
 
-test('stray #5.md is skipped, malformed ORDER:START sets unknown, and reviewer independence holds ([11-N2], [11-N3])', () => {
+test('stray #5.md is skipped, malformed ORDER:START sets unknown for builder and reviewer, and reviewer independence holds ([11-N2], [11-N3], [11-N11])', () => {
   const tip = 'a'.repeat(40);
   const claim = 'b'.repeat(40);
   const stream = [
     'ID\t#5',
     'ID\t1',
     'ID\t2',
+    'ID\t3',
     `${tip}:orders/#5.md:PRIORITY: P0`,
     `${tip}:orders/1.md:PRIORITY: P1`,
     `${tip}:orders/1.md:WORKFLOW: CROSS`,
     `${tip}:orders/2.md:PRIORITY: P2`,
     `${tip}:orders/2.md:WORKFLOW: CROSS`,
+    `${tip}:orders/3.md:PRIORITY: P2`,
+    `${tip}:orders/3.md:WORKFLOW: CROSS`,
     `LOG\t${claim} [ORDER:START] 1 role=builder garbage-token claim=${claim}`,
     `LOG\t${claim} [ORDER:START] 2 role=builder agent=antigravity claim=${claim}`,
     `LOG\t${claim} [ORDER:CLAIM] 2 agent=antigravity pending`,
+    `LOG\t${claim} [ORDER:START] 3 role=reviewer garbage-token claim=${claim}`,
   ].join('\n');
 
   const rows = evaluateSnapshotStream(stream, { tip, agent: 'antigravity' });
-  assert.deepEqual(rows.map((r) => r.id), ['1', '2']);
+  assert.deepEqual(rows.map((r) => r.id), ['1', '2', '3']);
 
   // Malformed [ORDER:START] keeps owner=unknown, status=STARTED, and blocks role eligibility.
   const r1 = rows.find((r) => r.id === '1');
@@ -743,6 +762,13 @@ test('stray #5.md is skipped, malformed ORDER:START sets unknown, and reviewer i
   assert.equal(r1.bStatus, 'STARTED');
   assert.equal(r1.bAssigned, false);
   assert.equal(r1.rAssigned, false);
+
+  // Malformed reviewer [ORDER:START] keeps reviewer owner=unknown, status=STARTED, and blocks reviewer assignment.
+  const r3 = rows.find((r) => r.id === '3');
+  assert.equal(r3.rOut, 'unknown');
+  assert.equal(r3.rStatus, 'STARTED');
+  assert.equal(r3.rAssigned, false);
+  assert.equal(r3.rGlobalElig, false);
 
   // Reviewer independence: antigravity built order 2, so antigravity cannot review order 2,
   // while an independent reviewer (claude) remains eligible.
