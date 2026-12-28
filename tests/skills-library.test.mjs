@@ -226,3 +226,40 @@ test('review-factory scan.sh and watch.sh pass syntax check and run on SHA-256 f
   assert.match(scanPending.stdout, /^PENDING 1 1 [0-9a-f]{7} OPEN\/OPEN /m);
   assert.match(scanPending.stdout, /^SCAN_DONE .* pending=1 /m);
 });
+
+test('builder self-check standards stay in the core skills and ship with their case library', (t) => {
+  const host = makeTempDir('ai-wf-selfcheck-');
+  t.after(() => fs.rmSync(host, { recursive: true, force: true }));
+  copyDir(SKILLS_SRC, path.join(host, 'skills'));
+  const synced = syncAgentSkills({ rootDir: host, registryPath: 'skills/registry.json' });
+  assert.equal(synced.ok, true, synced.problems.join('\n'));
+
+  const cfg = mergeConfig({ schemaVersion: 1, skills: { sourceRoot: 'skills' } });
+  for (const mirror of ['.agents/skills', '.claude/skills']) {
+    for (const stage of ['build', 'repair']) {
+      const txt = stageInstructions(stage, [], { rootDir: host, config: cfg, skillMirrorDir: mirror });
+      for (const rule of [
+        'single guard',
+        'state-transition table',
+        '**Mutation check**',
+        '### Self-check evidence',
+        'Repair the root cause, not the cited line',
+        'through the real writer function',
+        '| Async & switching |',
+      ]) {
+        assert.ok(txt.includes(rule), `${mirror} ${stage} instructions lack: ${rule}`);
+      }
+    }
+
+    // The case library is mirrored, its link resolves, and every section named in its index exists.
+    const skillDir = path.join(host, mirror, 'implementation');
+    const skill = fs.readFileSync(path.join(skillDir, 'SKILL.md'), 'utf8');
+    const link = skill.match(/\[cases\]\(([^)]+)\)/);
+    assert.ok(link, `${mirror} implementation does not link the case library`);
+    const cases = fs.readFileSync(path.join(skillDir, link[1]), 'utf8');
+    const indexed = [...cases.matchAll(/^\| [^|]+ \| ([A-Z]) \|/gm)].map((m) => m[1]);
+    const sections = [...cases.matchAll(/^## ([A-Z])\. /gm)].map((m) => m[1]);
+    assert.deepEqual(indexed, ['A', 'B', 'C', 'D', 'E']);
+    assert.deepEqual(sections, indexed);
+  }
+});
