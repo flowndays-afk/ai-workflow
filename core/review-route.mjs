@@ -78,16 +78,29 @@ export function next(s, options = {}) {
   const isSingleVendor = isSelfReview || topology !== 'cross-vendor';
   const sameAgentOk = isSingleVendor && s.distinctClaims === true;
 
+  // The caller verifies both linked ledger claims and the topic boundary.
+  // Never infer a valid exchange from a change of names or a model message.
+  const exchange = s.exchange;
+  const exchanged = exchange !== undefined;
+  if (exchanged && (!exchange || exchange.pairVerified !== true ||
+      !Number.isInteger(s.orderId) || s.orderId <= opts.legacyMergeCutoffId ||
+      !Number.isInteger(exchange.count) || exchange.count < 1 || exchange.count > 2 ||
+      isSingleVendor || exchange.previousBuilder !== s.reviewer || exchange.previousReviewer !== s.builder ||
+      !isCommitSha(exchange.boundary) || !isCommitSha(exchange.builderClaim) || !isCommitSha(exchange.reviewerClaim) ||
+      exchange.builderClaim === exchange.reviewerClaim ||
+      exchange.builderClaim !== s.builderClaim || exchange.reviewerClaim !== s.reviewerClaim ||
+      s.state === 'NEW')) return 'HOLD';
+  const limit = exchanged ? 5 : opts.maxRounds;
   if (!opts.allowedAgents.has(s.builder) || !opts.allowedAgents.has(s.reviewer)) return 'HOLD';
   if (s.builder === s.reviewer && !sameAgentOk) return 'HOLD';
   if (s.base !== opts.defaultBranch) return 'HOLD';
   if (opts.requireDeployNo && s.deploy !== 'NO') return 'HOLD';
   if (!['R1', 'R2', 'R3'].includes(s.risk) || !['CROSS', 'CRITICAL'].includes(s.workflow)) return 'HOLD';
-  if (!Number.isInteger(s.round) || s.round < 1 || s.round > opts.maxRounds) return 'HOLD';
+  if (!Number.isInteger(s.round) || s.round < 1 || s.round > limit) return 'HOLD';
   if (!isCommitSha(s.baseSha) || s.scopeVerified !== true) return 'HOLD';
 
-  // Permanent builder exclusion set for cross-vendor reviews (including takeover actors).
-  if (!isSingleVendor && Array.isArray(s.builderHistory) && s.builderHistory.includes(s.reviewer)) {
+  // Ordinary takeovers retain their permanent builder exclusion.
+  if (!exchanged && !isSingleVendor && Array.isArray(s.builderHistory) && s.builderHistory.includes(s.reviewer)) {
     return 'HOLD';
   }
 
@@ -115,6 +128,17 @@ export function next(s, options = {}) {
 
   if (s.state === 'NEW') return s.dependenciesDone === true && s.round === 1 ? 'BUILD' : 'WAIT';
   if (!isCommitSha(s.ready) || !isCommitSha(s.head)) return 'HOLD';
+  if (exchanged) {
+    if (s.head === exchange.boundary) {
+      return s.state === 'FIX' && s.author === s.builder && s.authenticated === true &&
+        s.signalSha === s.head && s.onlySignalSinceReady === true && s.reviewed === s.ready &&
+        s.reviewBase === s.baseSha ? 'REPAIR' : 'HOLD';
+    }
+    if (exchange.changedReady !== s.ready || s.ready === exchange.boundary) return 'HOLD';
+    if (exchanged && s.state === 'FIX' && exchange.count >= 2) return 'BLOCK';
+  if (s.state === 'PASS' && (s.risk === 'R3' || s.workflow === 'CRITICAL' ||
+        exchange.crossReviewedHead !== s.head)) return 'HOLD';
+  }
   if (s.state === 'READY') {
     return s.ready === s.head && s.author === s.builder && s.preflight === 'green' ? 'REVIEW' : 'WAIT';
   }
@@ -127,9 +151,9 @@ export function next(s, options = {}) {
       || s.signalSha !== s.head) {
     return 'HOLD';
   }
-  if (s.state === 'FIX') return s.round < opts.maxRounds ? 'REPAIR' : 'BLOCK';
+  if (s.state === 'FIX') return s.round < limit ? 'REPAIR' : 'BLOCK';
   // Technical gate failure returns to repair/re-review instead of asking the owner to merge.
-  if (s.ci === 'failed' && s.ciSha === s.head) return s.round < opts.maxRounds ? 'REPAIR' : 'BLOCK';
+  if (s.ci === 'failed' && s.ciSha === s.head) return s.round < limit ? 'REPAIR' : 'BLOCK';
   if (s.policy !== 'AUTO_AFTER_PASS' || s.merge !== 'squash') return 'HOLD';
   if (opts.requireDeployNo && s.reviewDeploy !== 'NO') return 'HOLD';
   if (s.touchesProtectedPath === true

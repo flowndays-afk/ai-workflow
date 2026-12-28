@@ -220,3 +220,29 @@ test('enforces independence topologies, permanent builderHistory exclusion, and 
   assert.equal(next({ ...r3Self, singleVendorR3Preauthorized: true, unbackfilledR3Count: 5 }), 'WAIT');
   assert.equal(next({ ...r3Self, singleVendorR3Preauthorized: true, unbackfilledR3Count: 2 }, { maxUnbackfilledR3: 2 }), 'WAIT');
 });
+
+test('only verified paired exchanges can route a fresh cross-review', () => {
+  const pass = baseOrder({ currentBase: SHA1_BASE, ready: SHA1_READY, head: '3'.repeat(40),
+    signalSha: '3'.repeat(40), author: 'codex', authenticated: true, reviewed: SHA1_READY,
+    reviewBase: SHA1_BASE, onlySignalSinceReady: true, policy: 'AUTO_AFTER_PASS', merge: 'squash',
+    reviewDeploy: 'NO', ci: 'green', ciSha: '3'.repeat(40), requiredChecksVerified: true, state: 'PASS' });
+  const exchange = {
+    count: 2, pairVerified: true, previousBuilder: 'codex', previousReviewer: 'claude',
+    builderClaim: 'd'.repeat(40), reviewerClaim: 'e'.repeat(40), boundary: 'f'.repeat(40),
+    changedReady: pass.ready, crossReviewedHead: pass.head,
+  };
+  const active = { ...pass, round: 5, orderId: 301, builderHistory: ['codex', 'claude'],
+    builderClaim: exchange.builderClaim, reviewerClaim: exchange.reviewerClaim, exchange };
+  assert.equal(next(active), 'MERGE_MAIN');
+  assert.equal(next({ ...active, state: 'FIX', author: 'claude', head: exchange.boundary,
+    signalSha: exchange.boundary }), 'REPAIR');
+  assert.equal(next({ ...active, state: 'FIX' }), 'BLOCK');
+  assert.equal(next({ ...active, reviewerClaim: pass.head }), 'HOLD');
+  for (const invalid of [{ pairVerified: false }, { changedReady: pass.head },
+    { crossReviewedHead: pass.ready }, { previousReviewer: 'codex' }, { count: 3 }]) {
+    assert.equal(next({ ...active, exchange: { ...exchange, ...invalid } }), 'HOLD');
+  }
+  assert.equal(next({ ...active, workflow: 'CRITICAL', risk: 'R3', builderModel: 'ADVANCED',
+    reviewerModel: 'ADVANCED', touchesProtectedPath: false, mergeClass: 'APPROVED_IMPL',
+    decisionBasisVerified: true, reversible: true, hasPendingDecision: false }), 'HOLD');
+});
