@@ -45,6 +45,15 @@ cleanup() {
 trap 'cleanup' EXIT
 echo "Logs $logs"
 
+# Remove any stale pre-existing file at HS_EVIDENCE_OUT before any check can fail.
+if [ -n "$evidence_out" ]; then
+  if [ -L "$evidence_out" ] || [ -d "$evidence_out" ]; then
+    echo "verify-local-ci failed: refusing to write evidence to symlink or directory ($evidence_out)" >&2
+    exit 1
+  fi
+  rm -f "$evidence_out"
+fi
+
 command -v node >/dev/null 2>&1 || {
   echo "verify-local-ci failed: node is required" >&2
   exit 1
@@ -52,19 +61,19 @@ command -v node >/dev/null 2>&1 || {
 
 if [ -n "$config_ref_env" ]; then
   rule_ref="$config_ref_env"
-elif git rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1; then
+elif GIT_NO_REPLACE_OBJECTS=1 git rev-parse -q --verify MERGE_HEAD >/dev/null 2>&1; then
   # During a trial merge, HEAD is the trusted base commit.
   rule_ref=HEAD
 else
   rule_ref="origin/$default_branch"
 fi
 
-if ! git rev-parse -q --verify "${rule_ref}^{tree}" >/dev/null 2>&1; then
+if ! GIT_NO_REPLACE_OBJECTS=1 git rev-parse -q --verify "${rule_ref}^{tree}" >/dev/null 2>&1; then
   echo "verify-local-ci failed: trusted ref unavailable ($rule_ref)" >&2
   exit 1
 fi
 
-base_commit=$(git rev-parse -q --verify "${rule_ref}^{commit}" 2>/dev/null || true)
+base_commit=$(GIT_NO_REPLACE_OBJECTS=1 git rev-parse -q --verify "${rule_ref}^{commit}" 2>/dev/null || true)
 if [ -z "$base_commit" ]; then
   echo "verify-local-ci failed: unable to resolve trusted base commit ($rule_ref)" >&2
   exit 1
@@ -78,10 +87,10 @@ extract_git_blob() {
   _egb_ref="$1"
   _egb_path="$2"
   _egb_dst="$3"
-  _egb_ls=$(git ls-tree "$_egb_ref" -- "$_egb_path" 2>/dev/null || true)
+  _egb_ls=$(GIT_NO_REPLACE_OBJECTS=1 git ls-tree "$_egb_ref" -- "$_egb_path" 2>/dev/null || true)
   case "$_egb_ls" in
     '100644 blob '*|'100755 blob '*)
-      if git show "$_egb_ref:$_egb_path" >"$_egb_dst" 2>/dev/null && [ -s "$_egb_dst" ]; then
+      if GIT_NO_REPLACE_OBJECTS=1 git show "$_egb_ref:$_egb_path" >"$_egb_dst" 2>/dev/null && [ -s "$_egb_dst" ]; then
         return 0
       fi
       return 1 ;;
@@ -175,6 +184,7 @@ fi
 # Extract or validate verification/index.mjs together with its sibling contracts/index.mjs
 # from the exact same layout (never mixed, never from the candidate working tree).
 verifier_mod=""
+contracts_mod=""
 if [ -n "$verifier_mod_env" ]; then
   _vm_dir=$(dirname "$verifier_mod_env")
   _vm_root=$(dirname "$_vm_dir")
@@ -189,6 +199,7 @@ if [ -n "$verifier_mod_env" ]; then
     exit 1
   fi
   verifier_mod="$verifier_mod_env"
+  contracts_mod="$_contracts_mod"
 else
   verifier_tmp=$(mktemp -d)
   chmod 700 "$verifier_tmp"
@@ -196,20 +207,31 @@ else
     exit 1
   fi
   verifier_mod="$verifier_tmp/verification/index.mjs"
+  contracts_mod="$verifier_tmp/contracts/index.mjs"
 fi
+
+# Pin trusted module digests in shell variables before any candidate code executes ([9-F6]).
+verifier_mod_sha256=$(file_sha256 "$verifier_mod") || {
+  echo "verify-local-ci failed: unable to hash trusted verification module" >&2
+  exit 1
+}
+contracts_mod_sha256=$(file_sha256 "$contracts_mod") || {
+  echo "verify-local-ci failed: unable to hash trusted contracts dependency" >&2
+  exit 1
+}
 
 work_tmp=$(mktemp -d)
 chmod 700 "$work_tmp"
 
 policy_json="$work_tmp/policy.json"
-if ! env -u NODE_OPTIONS -u NODE_PATH node "$loader" --git-ref "$rule_ref" json >"$policy_json" 2>"$work_tmp/policy.err"; then
+if ! env -u NODE_OPTIONS -u NODE_PATH GIT_NO_REPLACE_OBJECTS=1 node "$loader" --git-ref "$rule_ref" json >"$policy_json" 2>"$work_tmp/policy.err"; then
   cat "$work_tmp/policy.err" >&2 || true
   echo "verify-local-ci failed: unable to load trusted policy from $rule_ref" >&2
   exit 1
 fi
 
 cfg_get() {
-  env -u NODE_OPTIONS -u NODE_PATH node "$loader" --git-ref "$rule_ref" get "$1" 2>/dev/null || true
+  env -u NODE_OPTIONS -u NODE_PATH GIT_NO_REPLACE_OBJECTS=1 node "$loader" --git-ref "$rule_ref" get "$1" 2>/dev/null || true
 }
 
 local_gate_cmd=$(cfg_get ci.localGateCommand)
@@ -223,12 +245,12 @@ if [ -z "$local_gate_cmd" ]; then
   exit 1
 fi
 
-head_commit=$(git rev-parse -q --verify "HEAD^{commit}" 2>/dev/null || true)
+head_commit=$(GIT_NO_REPLACE_OBJECTS=1 git rev-parse -q --verify "HEAD^{commit}" 2>/dev/null || true)
 if [ -z "$head_commit" ]; then
   echo "verify-local-ci failed: unable to resolve HEAD commit" >&2
   exit 1
 fi
-mh=$(git rev-parse -q --verify "MERGE_HEAD^{commit}" 2>/dev/null || true)
+mh=$(GIT_NO_REPLACE_OBJECTS=1 git rev-parse -q --verify "MERGE_HEAD^{commit}" 2>/dev/null || true)
 if [ -n "$mh" ]; then
   candidate_commit="$mh"
   if [ -n "$expected_candidate_commit" ] && [ "$expected_candidate_commit" != "$mh" ]; then
@@ -242,7 +264,7 @@ elif [ -n "$expected_candidate_commit" ]; then
   fi
   if [ "$expected_candidate_commit" = "$head_commit" ]; then
     candidate_commit="$head_commit"
-  elif [ "$head_commit" = "$base_commit" ] && git merge-base --is-ancestor "$expected_candidate_commit" "$head_commit" 2>/dev/null; then
+  elif [ "$head_commit" = "$base_commit" ] && GIT_NO_REPLACE_OBJECTS=1 git merge-base --is-ancestor "$expected_candidate_commit" "$head_commit" 2>/dev/null; then
     # Trial merge reported "Already up to date" (candidate is already contained in trusted base).
     candidate_commit="$expected_candidate_commit"
   else
@@ -273,11 +295,12 @@ if ! env -u NODE_OPTIONS -u NODE_PATH node -e '
 
   const policyRaw = JSON.parse(fs.readFileSync(policyPath, "utf8"));
   const docsOnly = Array.isArray(policyRaw?.paths?.docsOnly) ? policyRaw.paths.docsOnly : [];
-  const cleanNodeEnv = { ...process.env };
+  const cleanNodeEnv = { ...process.env, GIT_NO_REPLACE_OBJECTS: "1" };
   delete cleanNodeEnv.NODE_OPTIONS;
   delete cleanNodeEnv.NODE_PATH;
 
   const gitRun = (args, opts = {}) => spawnSync("git", args, {
+    env: cleanNodeEnv,
     encoding: opts.buffer ? undefined : "utf8",
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -460,15 +483,6 @@ else
   echo "Suite standard"
 fi
 
-# Remove any stale pre-existing file at HS_EVIDENCE_OUT before candidate checks run.
-if [ -n "$evidence_out" ]; then
-  if [ -L "$evidence_out" ] || [ -d "$evidence_out" ]; then
-    echo "verify-local-ci failed: refusing to write evidence to symlink or directory ($evidence_out)" >&2
-    exit 1
-  fi
-  rm -f "$evidence_out"
-fi
-
 gate_status="skipped"
 gate_exit="null"
 build_status="skipped"
@@ -492,7 +506,8 @@ emit_evidence_if_requested() {
   fi
 
   # Re-extract both verification/index.mjs and contracts/index.mjs strictly from the
-  # immutable base commit OID into a fresh private directory after candidate code exits ([9-F6]).
+  # immutable base commit OID (with GIT_NO_REPLACE_OBJECTS=1) into a fresh private directory
+  # after candidate code exits, and verify both match their pre-gate SHA-256 digests ([9-F6]).
   # Note: same-user OS sandboxing limits still apply (see docs/self-host.md).
   ev_tmp_dir=$(mktemp -d) || {
     echo "verify-local-ci failed: unable to create private evidence temp dir" >&2
@@ -500,6 +515,20 @@ emit_evidence_if_requested() {
   }
   chmod 700 "$ev_tmp_dir"
   if ! extract_verification_pair "$base_commit" "$ev_tmp_dir"; then
+    rm -rf "$ev_tmp_dir" >/dev/null 2>&1 || true
+    ev_tmp_dir=""
+    return 1
+  fi
+  _recheck_ver_sha=$(file_sha256 "$ev_tmp_dir/verification/index.mjs" 2>/dev/null || true)
+  if [ "$_recheck_ver_sha" != "$verifier_mod_sha256" ]; then
+    echo "verify-local-ci failed: verification module integrity mismatch before evidence emission" >&2
+    rm -rf "$ev_tmp_dir" >/dev/null 2>&1 || true
+    ev_tmp_dir=""
+    return 1
+  fi
+  _recheck_con_sha=$(file_sha256 "$ev_tmp_dir/contracts/index.mjs" 2>/dev/null || true)
+  if [ "$_recheck_con_sha" != "$contracts_mod_sha256" ]; then
+    echo "verify-local-ci failed: contracts dependency integrity mismatch before evidence emission" >&2
     rm -rf "$ev_tmp_dir" >/dev/null 2>&1 || true
     ev_tmp_dir=""
     return 1
@@ -592,48 +621,52 @@ run_step() {
   fi
 }
 
-gate_rc=0
-run_step local_gate "$local_gate_cmd" || gate_rc=$?
-if [ "$gate_rc" -eq 0 ]; then
-  gate_status="pass"
-  gate_exit="0"
-else
-  gate_status="fail"
-  gate_exit="$gate_rc"
-  if [ "$PLAN_HAS_BUILD" = "1" ]; then
-    build_status="skipped"
-    build_exit="null"
-    if [ "$PLAN_RUN_BUILD" = "1" ]; then
-      build_skip_reason="prior-step-failed"
-    else
-      build_skip_reason="docs-only"
-    fi
-  fi
-  emit_evidence_if_requested || true
-  exit "$gate_rc"
-fi
-
-if [ "$PLAN_HAS_BUILD" = "1" ]; then
-  if [ "$PLAN_RUN_BUILD" = "0" ]; then
-    echo "Skipped (docs-only): build"
-    build_status="skipped"
-    build_exit="null"
-    build_skip_reason="docs-only"
+# Parse all post-gate handling and explicit exits before any candidate code runs ([9-F7]).
+{
+  gate_rc=0
+  run_step local_gate "$local_gate_cmd" || gate_rc=$?
+  if [ "$gate_rc" -eq 0 ]; then
+    gate_status="pass"
+    gate_exit="0"
   else
-    build_rc=0
-    run_step build "$build_cmd" || build_rc=$?
-    if [ "$build_rc" -eq 0 ]; then
-      build_status="pass"
-      build_exit="0"
-      build_skip_reason="null"
+    gate_status="fail"
+    gate_exit="$gate_rc"
+    if [ "$PLAN_HAS_BUILD" = "1" ]; then
+      build_status="skipped"
+      build_exit="null"
+      if [ "$PLAN_RUN_BUILD" = "1" ]; then
+        build_skip_reason="prior-step-failed"
+      else
+        build_skip_reason="docs-only"
+      fi
+    fi
+    emit_evidence_if_requested || true
+    exit "$gate_rc"
+  fi
+
+  if [ "$PLAN_HAS_BUILD" = "1" ]; then
+    if [ "$PLAN_RUN_BUILD" = "0" ]; then
+      echo "Skipped (docs-only): build"
+      build_status="skipped"
+      build_exit="null"
+      build_skip_reason="docs-only"
     else
-      build_status="fail"
-      build_exit="$build_rc"
-      build_skip_reason="null"
-      emit_evidence_if_requested || true
-      exit "$build_rc"
+      build_rc=0
+      run_step build "$build_cmd" || build_rc=$?
+      if [ "$build_rc" -eq 0 ]; then
+        build_status="pass"
+        build_exit="0"
+        build_skip_reason="null"
+      else
+        build_status="fail"
+        build_exit="$build_rc"
+        build_skip_reason="null"
+        emit_evidence_if_requested || true
+        exit "$build_rc"
+      fi
     fi
   fi
-fi
 
-emit_evidence_if_requested
+  emit_evidence_if_requested || exit $?
+  exit 0
+}

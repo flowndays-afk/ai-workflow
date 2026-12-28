@@ -27,10 +27,10 @@ hs_extract_trusted_file() {
   _htf_dest="$2"
   shift 2
   for _htf_p in "$@"; do
-    _htf_ls=$(git ls-tree "$_htf_ref" -- "$_htf_p" 2>/dev/null || true)
+    _htf_ls=$(GIT_NO_REPLACE_OBJECTS=1 git ls-tree "$_htf_ref" -- "$_htf_p" 2>/dev/null || true)
     case "$_htf_ls" in
       '100644 blob '*|'100755 blob '*)
-        if git show "$_htf_ref:$_htf_p" > "$_htf_dest" 2>/dev/null && [ -s "$_htf_dest" ]; then
+        if GIT_NO_REPLACE_OBJECTS=1 git show "$_htf_ref:$_htf_p" > "$_htf_dest" 2>/dev/null && [ -s "$_htf_dest" ]; then
           printf '%s\n' "$_htf_p"
           return 0
         fi ;;
