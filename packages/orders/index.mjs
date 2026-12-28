@@ -983,7 +983,7 @@ export function evaluateSnapshotStream(streamText, options) {
 
     if (line.startsWith('ID\t')) {
       const id = sanitizeTsv(line.slice(3));
-      if (id && !id.includes('/')) ensureOrder(id);
+      if (id && !id.includes('/') && cleanOrderId(id) === id) ensureOrder(id);
       continue;
     }
 
@@ -1015,8 +1015,8 @@ export function evaluateSnapshotStream(streamText, options) {
           rec.bStatus = 'STARTED';
           rec.bDone = true;
         } else if (tag === '[ORDER:START]' && subjTokens[2] === 'role=builder') {
-          const aTok = subjTokens[3] ?? '';
-          rec.bOwner = aTok.startsWith('agent=') ? aTok.slice(6) : '';
+          const m = (subjTokens[3] ?? '').match(agentTokRe);
+          rec.bOwner = m ? m[1] : 'unknown';
           rec.bStatus = 'STARTED';
           rec.bDone = true;
         } else if (tag === '[ORDER:CLAIM]') {
@@ -1036,8 +1036,8 @@ export function evaluateSnapshotStream(streamText, options) {
           rec.rStatus = 'STARTED';
           rec.rDone = true;
         } else if (tag === '[ORDER:START]' && subjTokens[2] === 'role=reviewer') {
-          const aTok = subjTokens[3] ?? '';
-          rec.rOwner = aTok.startsWith('agent=') ? aTok.slice(6) : '';
+          const m = (subjTokens[3] ?? '').match(agentTokRe);
+          rec.rOwner = m ? m[1] : 'unknown';
           rec.rStatus = 'STARTED';
           rec.rDone = true;
         } else if (tag === '[ORDER:REVIEWER]') {
@@ -1272,7 +1272,7 @@ export function formatQueueSnapshotRows(rows) {
 function usage() {
   return [
     'Usage:',
-    '  node packages/orders/index.mjs snapshot --tip <ref> [--agent <name>] [--fixed-p0 <csv>] [--new-priority-min-id <n>] [--agents-re <re>] [--input <file|->] [--format tsv|json]',
+    '  node packages/orders/index.mjs snapshot --tip <ref> [--agent <name>] [--fixed-p0 <csv>] [--new-priority-min-id <n>] [--agents-re <re>] [--sentinel <token>] [--input <file|->] [--format tsv|json]',
     '  node packages/orders/index.mjs evaluate [--fixed-p0 <csv>] [--new-priority-min-id <n>] [--input <file|->]',
   ].join('\n');
 }
@@ -1318,6 +1318,10 @@ function runCli(argv) {
     if (format !== 'tsv' && format !== 'json') {
       throw new OrdersEvaluationError('INVALID_ARGS', `Unsupported --format "${format}" (expected tsv or json)`);
     }
+    const sentinel = flags.sentinel ?? '';
+    if (sentinel && /[\t\r\n]/.test(sentinel)) {
+      throw new OrdersEvaluationError('INVALID_ARGS', 'sentinel must be a single-line token without tabs or newlines');
+    }
     const input = readInput(flags.input);
     const rows = evaluateSnapshotStream(input, {
       tip,
@@ -1336,6 +1340,9 @@ function runCli(argv) {
       }, null, 2)}\n`);
     } else {
       process.stdout.write(formatQueueSnapshotRows(rows));
+      if (sentinel) {
+        process.stdout.write(`${sentinel}:${rows.length}\n`);
+      }
     }
     return 0;
   }
@@ -1368,8 +1375,16 @@ function runCli(argv) {
   throw new OrdersEvaluationError('INVALID_ARGS', `Unknown command: ${cmd}`);
 }
 
-const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
-if (isMain) {
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  try {
+    return import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href;
+  } catch {
+    return false;
+  }
+}
+
+if (isMainModule()) {
   try {
     process.exitCode = runCli(process.argv.slice(2));
   } catch (err) {

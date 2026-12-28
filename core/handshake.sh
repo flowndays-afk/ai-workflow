@@ -138,13 +138,14 @@ hs_extract_trusted_orders_evaluator() {
 
 hs_orders_trusted_ref_oid() {
   _hotr_base="${HS_DEFAULT_BRANCH:-main}"
+  _hotr_remote_ref="refs/remotes/origin/${_hotr_base}"
   _hotr_ref=""
-  if GIT_NO_REPLACE_OBJECTS=1 git rev-parse --verify -q "origin/${_hotr_base}^{commit}" >/dev/null 2>&1; then
-    _hotr_ref="origin/${_hotr_base}"
+  if GIT_NO_REPLACE_OBJECTS=1 git rev-parse --verify -q "${_hotr_remote_ref}^{commit}" >/dev/null 2>&1; then
+    _hotr_ref="$_hotr_remote_ref"
   elif GIT_NO_REPLACE_OBJECTS=1 git rev-parse --verify -q "HEAD^{commit}" >/dev/null 2>&1; then
     _hotr_ref="HEAD"
   else
-    echo "=== ORDERS_EVALUATOR_UNAVAILABLE: no trusted Git ref (origin/${_hotr_base} or HEAD) available ===" >&2
+    echo "=== ORDERS_EVALUATOR_UNAVAILABLE: no trusted Git ref (${_hotr_remote_ref} or HEAD) available ===" >&2
     return 1
   fi
   GIT_NO_REPLACE_OBJECTS=1 git rev-parse --verify -q "${_hotr_ref}^{commit}" || {
@@ -4343,6 +4344,11 @@ ${_body_msg}"
 #   10:b_model 11:r_model 12:decl_status 13:decl_val 14:base_eff 15:eff 16:origin 17:warn
 #   18:inh_from 19:inh_via 20:block_reason 21:is_dead 22:b_global_elig 23:r_global_elig
 #   24:b_role_elig 25:r_role_elig 26:global_rank 27:b_rank 28:r_rank 29:b_assigned 30:r_assigned
+# Emit captured snapshot rows only when non-empty so awk never sees a phantom blank row.
+emit_snapshot_rows() {
+  [ -n "${1:-}" ] && printf '%s\n' "$1" || true
+}
+
 queue_snapshot_rows() {
   _qs_tip="$1"
   _qs_agent="${2:-}"
@@ -4375,8 +4381,9 @@ queue_snapshot_rows() {
     fi
     _qs_eval_dir="$_qs_own_dir"
   fi
+  _qs_sentinel="__AIWF_ORDERS_SNAP_OK:${_qs_tip}"
   _qs_rc=0
-  {
+  _qs_raw=$({
     git ls-tree --name-only "$_qs_tip" orders/ 2>/dev/null \
       | sed -n 's#^orders/\([^/]*\)\.md$#\1#p' \
       | awk '{ print "ID\t" $0 }'
@@ -4390,16 +4397,41 @@ queue_snapshot_rows() {
     --fixed-p0 "$HS_FIXED_P0_IDS" \
     --new-priority-min-id "$HS_NEW_PRIORITY_RULE_MIN_ID" \
     --agents-re "$HS_ALLOWED_AGENTS_RE" \
-    --format tsv || _qs_rc=$?
+    --sentinel "$_qs_sentinel" \
+    --format tsv) || _qs_rc=$?
   [ -z "$_qs_own_dir" ] || rm -rf "$_qs_own_dir"
-  return "$_qs_rc"
+  if [ "$_qs_rc" -ne 0 ]; then
+    return "$_qs_rc"
+  fi
+  if [ -z "$_qs_raw" ]; then
+    echo '=== ORDERS_EVALUATOR_UNAVAILABLE: orders evaluator exited 0 with empty output ===' >&2
+    return 1
+  fi
+  printf '%s\n' "$_qs_raw" | LC_ALL=C awk -v sentinel="$_qs_sentinel" '
+    {
+      lines[NR] = $0
+    }
+    END {
+      if (NR < 1) exit 1
+      expected = sentinel ":" (NR - 1)
+      if (lines[NR] != expected) exit 1
+      for (i = 1; i < NR; i++) {
+        if (split(lines[i], _c, "\t") != 30) exit 1
+      }
+      for (i = 1; i < NR; i++) {
+        print lines[i]
+      }
+    }' || {
+    echo '=== ORDERS_EVALUATOR_UNAVAILABLE: orders evaluator returned invalid or incomplete snapshot output ===' >&2
+    return 1
+  }
 }
 
 # next_order_id <TIP> <builder|reviewer> [TARGET_ID] -> first eligible id sorted by effective priority, then natural ID
 next_order_id() {
   _tip="$1"; _role="$2"; _target="${3:-}"
   _no_rows=$(queue_snapshot_rows "$_tip" "$HS_AGENT") || return 1
-  printf '%s\n' "$_no_rows" | LC_ALL=C awk -F'\t' -v role="$_role" -v target="$_target" '
+  emit_snapshot_rows "$_no_rows" | LC_ALL=C awk -F'\t' -v role="$_role" -v target="$_target" '
     target != "" && ("#" $1) != ("#" target) { next }
     role == "builder" && $24 == 1 { print $1; exit }
     role == "reviewer" && $25 == 1 { print $1; exit }'
@@ -4409,7 +4441,7 @@ next_order_id() {
 queue_has_future_work() {
   _tip="$1"; _role="$2"
   _qfw_rows=$(queue_snapshot_rows "$_tip" "$HS_AGENT") || exit 1
-  printf '%s\n' "$_qfw_rows" | LC_ALL=C awk -F'\t' -v role="$_role" '
+  emit_snapshot_rows "$_qfw_rows" | LC_ALL=C awk -F'\t' -v role="$_role" '
     role == "builder" && $2 == "NEW" && $29 == 1 && $21 == 0 { found = 1; exit }
     role == "reviewer" && (($2 == "NEW" && $30 == 1 && $21 == 0) || ($2 == "CLAIMED" && $30 == 1 && $23 == 1)) { found = 1; exit }
     END { exit !found }'
@@ -4419,7 +4451,7 @@ queue_has_future_work() {
 queue_has_active_work() {
   _tip="$1"
   _qaw_rows=$(queue_snapshot_rows "$_tip" "$HS_AGENT") || exit 1
-  printf '%s\n' "$_qaw_rows" | LC_ALL=C awk -F'\t' -v agent="$HS_AGENT" -v role="${ROLE:-builder}" '
+  emit_snapshot_rows "$_qaw_rows" | LC_ALL=C awk -F'\t' -v agent="$HS_AGENT" -v role="${ROLE:-builder}" '
     agent != "" && ((role == "builder" && $29 != 1) || (role == "reviewer" && $30 != 1)) { next }
     $2 == "CLAIMED" || ($2 == "NEW" && $21 == 0) { found = 1; exit }
     END { exit !found }'
@@ -4429,7 +4461,7 @@ queue_has_active_work() {
 print_order_priority_meta() {
   _pm_tip="$1"; _pm_id="$2"
   _pm_rows=$(queue_snapshot_rows "$_pm_tip" "$HS_AGENT") || exit 1
-  printf '%s\n' "$_pm_rows" | LC_ALL=C awk -F'\t' -v id="$_pm_id" '
+  emit_snapshot_rows "$_pm_rows" | LC_ALL=C awk -F'\t' -v id="$_pm_id" '
     ("#" $1) == ("#" id) {
       print "DECLARED_PRIORITY: " $13
       print "EFFECTIVE_PRIORITY: " $15
@@ -4452,7 +4484,7 @@ print_order_priority_meta() {
 print_unavailable_reason() {
   _ur_tip="$1"; _ur_role="$2"; _ur_id="$3"
   _ur_rows=$(queue_snapshot_rows "$_ur_tip" "$HS_AGENT") || exit 1
-  printf '%s\n' "$_ur_rows" | LC_ALL=C awk -F'\t' -v role="$_ur_role" -v id="$_ur_id" '
+  emit_snapshot_rows "$_ur_rows" | LC_ALL=C awk -F'\t' -v role="$_ur_role" -v id="$_ur_id" '
     ("#" $1) == ("#" id) {
       found = 1
       print "DECLARED_PRIORITY: " $13
@@ -4581,7 +4613,7 @@ case "$CMD" in
     [ -n "$TIP" ] || { echo "=== NO_ORDER_LEDGER ==="; exit 0; }
     hs_ensure_orders_evaluator || exit 1
     _ol_rows=$(queue_snapshot_rows "$TIP" "$HS_AGENT") || exit 1
-    printf '%s\n' "$_ol_rows" | LC_ALL=C awk -F'\t' -v agent="$HS_AGENT" '
+    emit_snapshot_rows "$_ol_rows" | LC_ALL=C awk -F'\t' -v agent="$HS_AGENT" '
       BEGIN {
         print "=== GLOBAL_ORDER (active sorted by effective priority, then natural ID) ==="
         bg = ""; rg = ""; br = ""; rr = ""
@@ -5881,7 +5913,7 @@ case "$CMD" in
           _stk_cands="$TARGET_ID"
         else
           _stk_rows=$(queue_snapshot_rows "$TIP" "$HS_AGENT") || exit 1
-          _stk_cands=$(printf '%s\n' "$_stk_rows" | LC_ALL=C awk -F'\t' '$2=="NEW" {print $1}')
+          _stk_cands=$(emit_snapshot_rows "$_stk_rows" | LC_ALL=C awk -F'\t' '$2=="NEW" {print $1}')
         fi
         for _sc in $_stk_cands; do
           git cat-file -e "$TIP:orders/$_sc.md" 2>/dev/null || continue
@@ -5935,7 +5967,7 @@ case "$CMD" in
       if [ -n "${4:-}" ] && [ "$4" != "$ID" ]; then echo "ORDER_CHANGED"; exit 2; fi
       if [ "$CMD" = order-peek ]; then
         _qr_rows=$(queue_snapshot_rows "$TIP" "$HS_AGENT") || exit 1
-        _qr=$(printf '%s\n' "$_qr_rows" | LC_ALL=C awk -F'\t' -v role="$ROLE" -v id="$ID" '
+        _qr=$(emit_snapshot_rows "$_qr_rows" | LC_ALL=C awk -F'\t' -v role="$ROLE" -v id="$ID" '
           role == "builder" && $24 == 1 { rk++; if (("#" $1) == ("#" id)) { print rk; exit } }
           role == "reviewer" && $25 == 1 { rk++; if (("#" $1) == ("#" id)) { print rk; exit } }')
         echo "=== ORDER_PEEK: $ID ==="
@@ -6002,8 +6034,8 @@ case "$CMD" in
     hs_ensure_orders_evaluator || exit 1
     _fn_rows=$(queue_snapshot_rows "$TIP" "$HS_AGENT") || exit 1
     # Orders under way keep their files until they are merged, whoever holds them.
-    _fn_running=$(printf '%s\n' "$_fn_rows" | LC_ALL=C awk -F'\t' -v busy="$_busy" '$2=="CLAIMED" || ($2=="NEW" && index(busy, "," $1 ",")) {print $1}')
-    _fn_eligible=$(printf '%s\n' "$_fn_rows" | LC_ALL=C awk -F'\t' -v list="$_list$_only" '$2=="NEW" && $24==1 { if (index(list, "," $1 ",")) print $1; else rest=rest $1 "\n" } END { printf "%s", rest }')
+    _fn_running=$(emit_snapshot_rows "$_fn_rows" | LC_ALL=C awk -F'\t' -v busy="$_busy" '$2=="CLAIMED" || ($2=="NEW" && index(busy, "," $1 ",")) {print $1}')
+    _fn_eligible=$(emit_snapshot_rows "$_fn_rows" | LC_ALL=C awk -F'\t' -v list="$_list$_only" '$2=="NEW" && $24==1 { if (index(list, "," $1 ",")) print $1; else rest=rest $1 "\n" } END { printf "%s", rest }')
     for ID in $_fn_eligible; do
       case "$_only" in ''|*",$ID,"*) ;; *) continue ;; esac
       case "$_busy" in *",$ID,"*) continue ;; esac
@@ -6032,7 +6064,7 @@ case "$CMD" in
       exit 0
     done
     # extended policy (rule ①): only after no normal order is claimable, consider stackable NEW orders.
-    _fn_stack_cands=$(printf '%s\n' "$_fn_rows" | LC_ALL=C awk -F'\t' -v list="$_list$_only" '$2=="NEW" && $24!=1 { if (index(list, "," $1 ",")) print $1; else rest=rest $1 "\n" } END { printf "%s", rest }')
+    _fn_stack_cands=$(emit_snapshot_rows "$_fn_rows" | LC_ALL=C awk -F'\t' -v list="$_list$_only" '$2=="NEW" && $24!=1 { if (index(list, "," $1 ",")) print $1; else rest=rest $1 "\n" } END { printf "%s", rest }')
     for ID in $_fn_stack_cands; do
       case "$_only" in ''|*",$ID,"*) ;; *) continue ;; esac
       case "$_busy" in *",$ID,"*) continue ;; esac
@@ -6237,7 +6269,7 @@ case "$CMD" in
       esac
       hs_ensure_orders_evaluator || exit 1
       _dep_rows=$(queue_snapshot_rows "$TIP" "") || exit 1
-      _dependents=$(printf '%s\n' "$_dep_rows" | LC_ALL=C awk -F'\t' -v id="$ID" '
+      _dependents=$(emit_snapshot_rows "$_dep_rows" | LC_ALL=C awk -F'\t' -v id="$ID" '
         $2=="DONE" || $2=="CANCELLED" || ("#" $1)==("#" id) { next }
         {
           n=split($4, dep, ",")

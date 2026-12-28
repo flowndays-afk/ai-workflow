@@ -147,7 +147,7 @@
         {
           "path": "packages/orders/index.mjs",
           "vendoredPath": "scripts/collab/orders/index.mjs",
-          "sha256": "5a595dbdb215b27a5bf2b6a69490a415a983b07cb7ffcf1f1207988fc1bd7270",
+          "sha256": "2e07bf23924d7461534cf5a4f39dea55e0d0a6ed420bf4c712b05451df214be6",
           "executable": false
         }
       ]

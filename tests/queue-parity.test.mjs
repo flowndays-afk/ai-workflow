@@ -537,3 +537,224 @@ test('evaluateSnapshotStream sanitizes tab/CR/LF injection and keeps strict 30-c
   assert.equal(cols[14], 'P2');
   assert.doesNotMatch(lines[0], /\r/);
 });
+
+test('symlinked TMPDIR works, and silent/truncated/throwing evaluators fail closed across all callers ([11-R1-1])', (t) => {
+  const orders = {
+    '1': makeOrderMd('1', { priority: 'P1' }),
+    '2': makeOrderMd('2', { priority: 'P2', after: '1' }),
+    '3': makeOrderMd('3', { priority: 'P2', after: '1' }),
+    '7': makeOrderMd('7', { priority: 'P2' }),
+  };
+  const fixture = createParityRepo(t, { orders });
+
+  // 1. Symlinked TMPDIR must behave identically to a real TMPDIR (never fail open as QUEUE_EMPTY).
+  const realTmp = path.join(fixture.root, 'real-tmp');
+  const linkTmp = path.join(fixture.root, 'link-tmp');
+  fs.mkdirSync(realTmp, { recursive: true });
+  fs.symlinkSync(realTmp, linkTmp);
+  const symEnv = { TMPDIR: linkTmp };
+
+  const listSym = fixture.run(['order-list'], symEnv);
+  assert.equal(listSym.status, 0, listSym.stderr || listSym.stdout);
+  assert.equal(parseOrderListOutput(listSym.stdout).length, 4);
+
+  const peekSym = fixture.run(['order-peek', 'builder', 'antigravity'], symEnv);
+  assert.equal(peekSym.status, 0, peekSym.stderr || peekSym.stdout);
+  assert.match(peekSym.stdout, /=== ORDER_PEEK: 1 ===/);
+
+  const peekTargetSym = fixture.run(['order-peek', 'builder', 'antigravity', '1'], symEnv);
+  assert.equal(peekTargetSym.status, 0, peekTargetSym.stderr || peekTargetSym.stdout);
+  assert.match(peekTargetSym.stdout, /=== ORDER_PEEK: 1 ===/);
+
+  const fnSym = fixture.run(['factory-next'], { ...symEnv, HS_FACTORY: '1' });
+  assert.equal(fnSym.status, 0, fnSym.stderr || fnSym.stdout);
+  assert.match(fnSym.stdout, /=== FACTORY_ORDER: 1 ===/);
+
+  const cancelBlocked = fixture.run(['order-cancel', '1', 'Owner confirmed cancel', '--replaced-by', '7'], symEnv);
+  assert.notEqual(cancelBlocked.status, 0);
+  assert.match(`${cancelBlocked.stdout}\n${cancelBlocked.stderr}`, /unfinished orders still depend on 1: #2\(NEW\) #3\(NEW\)/);
+
+  const waitSym = fixture.run(['order-wait', 'builder', '1'], symEnv);
+  assert.equal(waitSym.status, 0, waitSym.stderr || waitSym.stdout);
+  assert.match(waitSym.stdout, /ORDER_AVAILABLE/);
+
+  // 2. Trusted evaluator exiting 0 with NO output must fail closed on every caller (never cancel or report QUEUE_EMPTY).
+  const woTipBefore = git(fixture.work, 'rev-parse', 'refs/remotes/origin/work-orders');
+  const silentMod = 'export const x = 1;\n';
+  fs.writeFileSync(path.join(fixture.work, 'packages/orders/index.mjs'), silentMod);
+  git(fixture.work, 'add', 'packages/orders/index.mjs');
+  git(fixture.work, 'commit', '-m', 'silent evaluator');
+  git(fixture.work, 'push', 'origin', 'main');
+
+  for (const [args, extraEnv] of [
+    [['order-list'], {}],
+    [['order-peek', 'builder', 'antigravity'], {}],
+    [['order-peek', 'builder', 'antigravity', '1'], {}],
+    [['order-next', 'builder', 'antigravity'], {}],
+    [['order-wait', 'builder', '1'], {}],
+    [['factory-next'], { HS_FACTORY: '1' }],
+    [['order-cancel', '1', 'Owner confirmed cancel', '--replaced-by', '7'], {}],
+  ]) {
+    const res = fixture.run(args, extraEnv);
+    assert.notEqual(res.status, 0, `silent evaluator must fail closed for ${args.join(' ')}`);
+    assert.match(res.stderr, /ORDERS_EVALUATOR_UNAVAILABLE/, `missing explicit error for ${args.join(' ')}`);
+    assert.doesNotMatch(res.stdout, /QUEUE_EMPTY|ORDER_NOT_FOUND|FACTORY_STOP|ORDER_CANCELLED|ORDER_AVAILABLE/);
+  }
+  assert.equal(git(fixture.work, 'rev-parse', 'refs/remotes/origin/work-orders'), woTipBefore, 'silent evaluator must not mutate ledger');
+
+  // 3. Trusted evaluator emitting valid rows WITHOUT completion sentinel fails closed.
+  const noSentinelMod = [
+    'import fs from "node:fs";',
+    `process.stdout.write("${'1'}\tNEW\t-\t\tCROSS\tOPEN\tOPEN\tOPEN\tOPEN\t-\t-\tvalid\tP1\tP1\tP1\tdeclared\t-\tNONE\tNONE\tNONE\t0\t1\t0\t1\t0\t1\t1\t-\t1\t0\\n");`,
+  ].join('\n');
+  fs.writeFileSync(path.join(fixture.work, 'packages/orders/index.mjs'), noSentinelMod);
+  git(fixture.work, 'add', 'packages/orders/index.mjs');
+  git(fixture.work, 'commit', '-m', 'missing sentinel evaluator');
+  git(fixture.work, 'push', 'origin', 'main');
+  const noSentRes = fixture.run(['order-list']);
+  assert.notEqual(noSentRes.status, 0);
+  assert.match(noSentRes.stderr, /ORDERS_EVALUATOR_UNAVAILABLE/);
+
+  // 4. Trusted evaluator emitting wrong row count in sentinel fails closed.
+  const badCountMod = [
+    'const tipIdx = process.argv.indexOf("--tip");',
+    'const tip = process.argv[tipIdx + 1];',
+    'process.stdout.write(`1\tNEW\t-\t\tCROSS\tOPEN\tOPEN\tOPEN\tOPEN\t-\t-\tvalid\tP1\tP1\tP1\tdeclared\t-\tNONE\tNONE\tNONE\t0\t1\t0\t1\t0\t1\t1\t-\t1\t0\\n__AIWF_ORDERS_SNAP_OK:${tip}:2\\n`);',
+  ].join('\n');
+  fs.writeFileSync(path.join(fixture.work, 'packages/orders/index.mjs'), badCountMod);
+  git(fixture.work, 'add', 'packages/orders/index.mjs');
+  git(fixture.work, 'commit', '-m', 'wrong count evaluator');
+  git(fixture.work, 'push', 'origin', 'main');
+  const badCountRes = fixture.run(['order-list']);
+  assert.notEqual(badCountRes.status, 0);
+  assert.match(badCountRes.stderr, /ORDERS_EVALUATOR_UNAVAILABLE/);
+
+  // 5. Trusted evaluator that throws exits non-zero.
+  fs.writeFileSync(path.join(fixture.work, 'packages/orders/index.mjs'), 'throw new Error("BOOM_EVAL");\n');
+  git(fixture.work, 'add', 'packages/orders/index.mjs');
+  git(fixture.work, 'commit', '-m', 'throwing evaluator');
+  git(fixture.work, 'push', 'origin', 'main');
+  const throwRes = fixture.run(['order-list']);
+  assert.notEqual(throwRes.status, 0);
+  assert.match(throwRes.stderr, /BOOM_EVAL/);
+});
+
+test('tag, local branch, git-replace, and working-tree copies cannot shadow refs/remotes/origin/main ([11-R1-2], [11-N8])', (t) => {
+  const orders = {
+    '1': makeOrderMd('1', { priority: 'P1' }),
+  };
+  const fixture = createParityRepo(t, { orders });
+  const baseOrdersContent = fs.readFileSync(path.join(fixture.work, 'packages/orders/index.mjs'), 'utf8');
+  const baseCommit = git(fixture.work, 'rev-parse', 'HEAD');
+
+  // Create candidate branch with stderr marker in packages/orders/index.mjs.
+  git(fixture.work, 'checkout', '-b', 'feat/shadow-test');
+  const poisonedContent = `process.stderr.write("CANDIDATE_SHADOW_RAN\\n");\n${baseOrdersContent}`;
+  fs.writeFileSync(path.join(fixture.work, 'packages/orders/index.mjs'), poisonedContent);
+  git(fixture.work, 'add', 'packages/orders/index.mjs');
+  git(fixture.work, 'commit', '-m', 'candidate poisoned evaluator');
+  const poisonedCommit = git(fixture.work, 'rev-parse', 'HEAD');
+
+  // 1. Checked-out working tree differs from refs/remotes/origin/main -> remote base runs.
+  const wtRes = fixture.run(['order-list']);
+  assert.equal(wtRes.status, 0, wtRes.stderr || wtRes.stdout);
+  assert.doesNotMatch(wtRes.stderr, /CANDIDATE_SHADOW_RAN/);
+
+  // 2. Tag named origin/main pointing to candidate commit must NOT shadow refs/remotes/origin/main.
+  git(fixture.work, 'tag', 'origin/main', poisonedCommit);
+  const tagRes = fixture.run(['order-list']);
+  assert.equal(tagRes.status, 0, tagRes.stderr || tagRes.stdout);
+  assert.doesNotMatch(tagRes.stderr, /CANDIDATE_SHADOW_RAN/);
+  git(fixture.work, 'tag', '-d', 'origin/main');
+
+  // 3. Local branch named origin/main pointing to candidate commit must NOT shadow refs/remotes/origin/main.
+  git(fixture.work, 'branch', 'origin/main', poisonedCommit);
+  const branchRes = fixture.run(['order-list']);
+  assert.equal(branchRes.status, 0, branchRes.stderr || branchRes.stdout);
+  assert.doesNotMatch(branchRes.stderr, /CANDIDATE_SHADOW_RAN/);
+  git(fixture.work, 'branch', '-D', 'origin/main');
+
+  // 4. git replace ref on the base orders blob must be ignored due to GIT_NO_REPLACE_OBJECTS=1 ([11-N8]).
+  git(fixture.work, 'checkout', 'main');
+  assert.equal(git(fixture.work, 'rev-parse', 'HEAD'), baseCommit);
+  const realBlob = git(fixture.work, 'rev-parse', 'refs/remotes/origin/main:packages/orders/index.mjs');
+  const poisonedBlob = execFileSync('git', ['hash-object', '-w', '--stdin'], {
+    cwd: fixture.work,
+    input: poisonedContent,
+    encoding: 'utf8',
+  }).trim();
+  git(fixture.work, 'replace', realBlob, poisonedBlob);
+  const replaceRes = fixture.run(['order-list']);
+  assert.equal(replaceRes.status, 0, replaceRes.stderr || replaceRes.stdout);
+  assert.doesNotMatch(replaceRes.stderr, /CANDIDATE_SHADOW_RAN/);
+  git(fixture.work, 'replace', '-d', realBlob);
+});
+
+for (const objectFormat of ['sha1', 'sha256']) {
+  test(`empty ledger prints no phantom order row (${objectFormat}) ([11-R1-3])`, (t) => {
+    const fixture = createParityRepo(t, { objectFormat, orders: {} });
+    const listRes = fixture.run(['order-list']);
+    assert.equal(listRes.status, 0, listRes.stderr || listRes.stdout);
+    assert.equal(
+      listRes.stdout,
+      [
+        '=== GLOBAL_ORDER (active sorted by effective priority, then natural ID) ===',
+        'BUILDER_CLAIMABLE_ORDER: NONE',
+        'REVIEWER_CLAIMABLE_ORDER: NONE',
+        'BUILDER_ELIGIBLE_FOR_antigravity: NONE',
+        'REVIEWER_ELIGIBLE_FOR_antigravity: NONE',
+        '',
+      ].join('\n'),
+    );
+
+    const peekRes = fixture.run(['order-peek', 'builder', 'antigravity']);
+    assert.equal(peekRes.status, 0, peekRes.stderr || peekRes.stdout);
+    assert.match(peekRes.stdout, /QUEUE_EMPTY/);
+
+    const peekMissing = fixture.run(['order-peek', 'builder', 'antigravity', '1']);
+    assert.equal(peekMissing.status, 2);
+    assert.match(peekMissing.stdout, /ORDER_NOT_FOUND/);
+  });
+}
+
+test('stray #5.md is skipped, malformed ORDER:START sets unknown, and reviewer independence holds ([11-N2], [11-N3])', () => {
+  const tip = 'a'.repeat(40);
+  const claim = 'b'.repeat(40);
+  const stream = [
+    'ID\t#5',
+    'ID\t1',
+    'ID\t2',
+    `${tip}:orders/#5.md:PRIORITY: P0`,
+    `${tip}:orders/1.md:PRIORITY: P1`,
+    `${tip}:orders/1.md:WORKFLOW: CROSS`,
+    `${tip}:orders/2.md:PRIORITY: P2`,
+    `${tip}:orders/2.md:WORKFLOW: CROSS`,
+    `LOG\t${claim} [ORDER:START] 1 role=builder garbage-token claim=${claim}`,
+    `LOG\t${claim} [ORDER:START] 2 role=builder agent=antigravity claim=${claim}`,
+    `LOG\t${claim} [ORDER:CLAIM] 2 agent=antigravity pending`,
+  ].join('\n');
+
+  const rows = evaluateSnapshotStream(stream, { tip, agent: 'antigravity' });
+  assert.deepEqual(rows.map((r) => r.id), ['1', '2']);
+
+  // Malformed [ORDER:START] keeps owner=unknown, status=STARTED, and blocks role eligibility.
+  const r1 = rows.find((r) => r.id === '1');
+  assert.equal(r1.bOut, 'unknown');
+  assert.equal(r1.bStatus, 'STARTED');
+  assert.equal(r1.bAssigned, false);
+  assert.equal(r1.rAssigned, false);
+
+  // Reviewer independence: antigravity built order 2, so antigravity cannot review order 2,
+  // while an independent reviewer (claude) remains eligible.
+  const r2 = rows.find((r) => r.id === '2');
+  assert.equal(r2.bOut, 'antigravity');
+  assert.equal(r2.rOut, 'OPEN');
+  assert.equal(r2.rGlobalElig, true);
+  assert.equal(r2.rAssigned, false);
+  assert.equal(r2.rRoleElig, false);
+
+  const peerRows = evaluateSnapshotStream(stream, { tip, agent: 'claude' });
+  const r2Peer = peerRows.find((r) => r.id === '2');
+  assert.equal(r2Peer.rAssigned, true);
+  assert.equal(r2Peer.rRoleElig, true);
+});
