@@ -3853,7 +3853,7 @@ run_local_ci_verify() {
   do
     _vp_v="${_vpair%%:*}"
     _vp_c="${_vpair#*:}"
-    _vp_v_ls=$(git ls-tree "$BASE_SHA" -- "$_vp_v" 2>/dev/null || true)
+    _vp_v_ls=$(GIT_NO_REPLACE_OBJECTS=1 git ls-tree "$BASE_SHA" -- "$_vp_v" 2>/dev/null || true)
     if [ -z "$_vp_v_ls" ]; then
       continue
     fi
@@ -3869,7 +3869,7 @@ run_local_ci_verify() {
       echo "=== MERGE_BLOCKED: unable to extract trusted verification module on origin/$_lci_base ($_vp_v) ===" >&2
       exit 1
     fi
-    _vp_c_ls=$(git ls-tree "$BASE_SHA" -- "$_vp_c" 2>/dev/null || true)
+    _vp_c_ls=$(GIT_NO_REPLACE_OBJECTS=1 git ls-tree "$BASE_SHA" -- "$_vp_c" 2>/dev/null || true)
     case "$_vp_c_ls" in
       '100644 blob '*|'100755 blob '*)
         if ! hs_extract_trusted_file "$BASE_SHA" "$VERIFY_LOADER_DIR/contracts/index.mjs" "$_vp_c" >/dev/null; then

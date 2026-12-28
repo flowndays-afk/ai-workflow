@@ -1235,4 +1235,137 @@ for (const objectFormat of ['sha1', 'sha256']) {
       });
     }
   }
+
+  test(`ESCALATE [9-F8] failed evidence write fails closed and never reports PASS (${objectFormat})`, (t) => {
+    const tmp = makeTempDir(t, `ai-wf-f8-${objectFormat}-`);
+    const remote = path.join(tmp, 'remote.git');
+    const work = path.join(tmp, 'work');
+    git(tmp, 'init', '--bare', `--object-format=${objectFormat}`, '-b', 'main', remote);
+    fs.mkdirSync(work, { recursive: true });
+    git(work, 'init', `--object-format=${objectFormat}`, '-b', 'main');
+    git(work, 'config', 'user.email', 'test@example.com');
+    git(work, 'config', 'user.name', 'Test User');
+    git(work, 'remote', 'add', 'origin', remote);
+
+    const copyInto = (srcRel, dstRel, exec = false) => {
+      const dst = path.join(work, dstRel);
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      fs.copyFileSync(path.join(REPO_ROOT, srcRel), dst);
+      fs.chmodSync(dst, exec ? 0o755 : 0o644);
+    };
+    copyInto('core/handshake.sh', 'core/handshake.sh', true);
+    copyInto('core/verify-local-ci.sh', 'core/verify-local-ci.sh', true);
+    copyInto('core/config-loader.mjs', 'core/config-loader.mjs', false);
+    copyInto('core/review-carryover.mjs', 'core/review-carryover.mjs', false);
+    copyInto('packages/contracts/index.mjs', 'packages/contracts/index.mjs', false);
+    copyInto('packages/verification/index.mjs', 'packages/verification/index.mjs', false);
+
+    const cfg = {
+      schemaVersion: 1,
+      project: { name: 'f8-app', timezone: 'UTC' },
+      branches: { default: 'main', release: 'prod', orders: 'work-orders', planIds: 'plan-ids' },
+      agents: { allowed: ['claude', 'codex', 'antigravity'] },
+      paths: { docsOnly: ['README.md', 'docs/**/*.md'] },
+      ci: {
+        mode: 'local',
+        localGateCommand: 'sh gate.sh',
+        buildCommand: 'exit 0',
+        lockfilePath: null,
+        installedLockfilePath: null,
+      },
+    };
+    fs.mkdirSync(path.join(work, '.collab'), { recursive: true });
+    fs.writeFileSync(path.join(work, '.collab/config.json'), JSON.stringify(cfg, null, 2));
+    fs.writeFileSync(path.join(work, 'README.md'), '# F8\n');
+    git(work, 'add', '.');
+    git(work, 'commit', '-m', 'base');
+    git(work, 'push', '-u', 'origin', 'main');
+
+    const runHs = (branch, evPath, extraPathPrefix = null) => {
+      const caseTmp = path.join(tmp, `tmp-${path.basename(evPath)}-${extraPathPrefix ? 'bash' : 'sh'}`);
+      fs.mkdirSync(caseTmp, { recursive: true });
+      const env = { ...process.env, TMPDIR: caseTmp, HS_EVIDENCE_OUT: evPath };
+      for (const k of ['HS_AGENT', 'HS_ROLE', 'HS_CLAIM', 'HS_CONFIG_LOADER', 'HS_CONFIG_REF', 'HS_VERIFICATION_MODULE', 'HS_TEST_ALL']) {
+        delete env[k];
+      }
+      if (extraPathPrefix) env.PATH = `${extraPathPrefix}:${env.PATH || ''}`;
+      return spawnSync('sh', [path.join(work, 'core/handshake.sh'), 'verify-local-merge', 'main', branch], {
+        cwd: work,
+        env,
+        encoding: 'utf8',
+      });
+    };
+
+    const bashLookup = spawnSync('sh', ['-c', 'command -v bash'], { encoding: 'utf8' });
+    const bashPath = bashLookup.status === 0 ? bashLookup.stdout.trim() : '';
+    const shells = [['default-sh', null]];
+    if (bashPath) {
+      const bashBinDir = path.join(tmp, 'bash-sh-bin');
+      fs.mkdirSync(bashBinDir, { recursive: true });
+      fs.symlinkSync(bashPath, path.join(bashBinDir, 'sh'));
+      shells.push(['bash-as-sh', bashBinDir]);
+    } else {
+      t.diagnostic('bash not available; skipped bash-as-sh subcase');
+    }
+
+    // Case A: parent of HS_EVIDENCE_OUT is a regular file (mkdir/cp/mv fail).
+    git(work, 'checkout', '-b', 'feat/f8-pass', 'main');
+    fs.writeFileSync(path.join(work, 'gate.sh'), 'exit 0\n');
+    git(work, 'add', 'gate.sh');
+    git(work, 'commit', '-m', 'passing gate');
+    git(work, 'push', 'origin', 'feat/f8-pass');
+    git(work, 'checkout', 'main');
+
+    const fileAsParent = path.join(tmp, 'parent-is-file');
+    fs.writeFileSync(fileAsParent, 'not a directory\n');
+    for (const [label, prefix] of shells) {
+      const resA = runHs('feat/f8-pass', path.join(fileAsParent, 'evidence.json'), prefix);
+      assert.notEqual(resA.status, 0, `case A (${label}): must fail closed\n${resA.stdout}\n${resA.stderr}`);
+      assert.match(resA.stdout + resA.stderr, /MERGE_BLOCKED_CI/);
+      assert.doesNotMatch(resA.stdout + resA.stderr, /RESULT: PASS/);
+    }
+
+    // Case D: HS_EVIDENCE_OUT is a directory.
+    const dirTarget = path.join(tmp, 'ev-is-dir');
+    fs.mkdirSync(dirTarget, { recursive: true });
+    for (const [label, prefix] of shells) {
+      const resD = runHs('feat/f8-pass', dirTarget, prefix);
+      assert.notEqual(resD.status, 0, `case D (${label}): must fail closed\n${resD.stdout}\n${resD.stderr}`);
+      assert.match(resD.stdout + resD.stderr, /MERGE_BLOCKED_CI/);
+      assert.doesNotMatch(resD.stdout + resD.stderr, /RESULT: PASS/);
+    }
+
+    // Case C & E: candidate writes forged evidence at HS_EVIDENCE_OUT and blocks stage path with a directory or symlink.
+    for (const stageMode of ['dir', 'symlink']) {
+      const evPath = path.join(tmp, `ev-stage-${stageMode}.json`);
+      const branch = `feat/f8-stage-${stageMode}`;
+      const blockCmd = stageMode === 'dir'
+        ? `mkdir -p "${evPath}.tmp.$p"`
+        : `ln -sf "${path.join(tmp, 'nonexistent-target')}" "${evPath}.tmp.$p"`;
+      git(work, 'checkout', '-b', branch, 'main');
+      fs.writeFileSync(path.join(work, 'gate.sh'), [
+        `printf '%s\\n' '{"status":"pass","forged":true}' > "${evPath}"`,
+        'p="$PPID"',
+        'for _i in 1 2 3 4; do',
+        '  [ -n "$p" ] && [ "$p" -gt 1 ] || break',
+        `  ${blockCmd} 2>/dev/null || true`,
+        '  p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d " ")',
+        'done',
+        'exit 0',
+        '',
+      ].join('\n'));
+      git(work, 'add', 'gate.sh');
+      git(work, 'commit', '-m', `candidate blocks stage with ${stageMode}`);
+      git(work, 'push', 'origin', branch);
+      git(work, 'checkout', 'main');
+
+      for (const [label, prefix] of shells) {
+        const res = runHs(branch, evPath, prefix);
+        assert.notEqual(res.status, 0, `case ${stageMode} (${label}): must fail closed\n${res.stdout}\n${res.stderr}`);
+        assert.match(res.stdout + res.stderr, /MERGE_BLOCKED_CI/);
+        assert.doesNotMatch(res.stdout + res.stderr, /RESULT: PASS/);
+        assert.equal(fs.existsSync(evPath), false, `case ${stageMode} (${label}): forged evidence file must be removed`);
+      }
+    }
+  });
 }

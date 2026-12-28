@@ -489,19 +489,35 @@ build_status="skipped"
 build_exit="null"
 build_skip_reason="null"
 
+_ev_cleanup_on_fail() {
+  if [ -n "${_ev_stage:-}" ] && [ -f "$_ev_stage" ] && [ ! -L "$_ev_stage" ]; then
+    rm -f "$_ev_stage" >/dev/null 2>&1 || true
+  fi
+  if [ -n "$evidence_out" ] && [ -f "$evidence_out" ] && [ ! -L "$evidence_out" ]; then
+    rm -f "$evidence_out" >/dev/null 2>&1 || true
+  fi
+  if [ -n "$ev_tmp_dir" ]; then
+    rm -rf "$ev_tmp_dir" >/dev/null 2>&1 || true
+    ev_tmp_dir=""
+  fi
+}
+
 emit_evidence_if_requested() {
   [ -n "$evidence_out" ] || return 0
+  _ev_stage=""
   if [ -L "$evidence_out" ] || [ -d "$evidence_out" ]; then
     echo "verify-local-ci failed: refusing to write evidence to symlink or directory ($evidence_out)" >&2
     return 1
   fi
   if [ ! -f "$plan_json" ] || [ -L "$plan_json" ]; then
     echo "verify-local-ci failed: verification plan missing or symlinked before evidence emission" >&2
+    _ev_cleanup_on_fail
     return 1
   fi
   _cur_plan_sha=$(file_sha256 "$plan_json" 2>/dev/null || true)
   if [ "$_cur_plan_sha" != "$plan_file_sha256" ]; then
     echo "verify-local-ci failed: verification plan was modified during execution" >&2
+    _ev_cleanup_on_fail
     return 1
   fi
 
@@ -511,35 +527,44 @@ emit_evidence_if_requested() {
   # Note: same-user OS sandboxing limits still apply (see docs/self-host.md).
   ev_tmp_dir=$(mktemp -d) || {
     echo "verify-local-ci failed: unable to create private evidence temp dir" >&2
+    _ev_cleanup_on_fail
     return 1
   }
-  chmod 700 "$ev_tmp_dir"
+  chmod 700 "$ev_tmp_dir" || {
+    echo "verify-local-ci failed: unable to secure private evidence temp dir" >&2
+    _ev_cleanup_on_fail
+    return 1
+  }
   if ! extract_verification_pair "$base_commit" "$ev_tmp_dir"; then
-    rm -rf "$ev_tmp_dir" >/dev/null 2>&1 || true
-    ev_tmp_dir=""
+    _ev_cleanup_on_fail
     return 1
   fi
   _recheck_ver_sha=$(file_sha256 "$ev_tmp_dir/verification/index.mjs" 2>/dev/null || true)
   if [ "$_recheck_ver_sha" != "$verifier_mod_sha256" ]; then
     echo "verify-local-ci failed: verification module integrity mismatch before evidence emission" >&2
-    rm -rf "$ev_tmp_dir" >/dev/null 2>&1 || true
-    ev_tmp_dir=""
+    _ev_cleanup_on_fail
     return 1
   fi
   _recheck_con_sha=$(file_sha256 "$ev_tmp_dir/contracts/index.mjs" 2>/dev/null || true)
   if [ "$_recheck_con_sha" != "$contracts_mod_sha256" ]; then
     echo "verify-local-ci failed: contracts dependency integrity mismatch before evidence emission" >&2
-    rm -rf "$ev_tmp_dir" >/dev/null 2>&1 || true
-    ev_tmp_dir=""
+    _ev_cleanup_on_fail
     return 1
   fi
-  cp "$plan_json" "$ev_tmp_dir/plan.json"
-  chmod 600 "$ev_tmp_dir/plan.json"
+  cp "$plan_json" "$ev_tmp_dir/plan.json" || {
+    echo "verify-local-ci failed: unable to copy verification plan for evidence emission" >&2
+    _ev_cleanup_on_fail
+    return 1
+  }
+  chmod 600 "$ev_tmp_dir/plan.json" || {
+    echo "verify-local-ci failed: unable to secure verification plan copy" >&2
+    _ev_cleanup_on_fail
+    return 1
+  }
   _recheck_sha=$(file_sha256 "$ev_tmp_dir/plan.json" 2>/dev/null || true)
   if [ "$_recheck_sha" != "$plan_file_sha256" ]; then
     echo "verify-local-ci failed: verification plan copy mismatch before evidence emission" >&2
-    rm -rf "$ev_tmp_dir" >/dev/null 2>&1 || true
-    ev_tmp_dir=""
+    _ev_cleanup_on_fail
     return 1
   fi
 
@@ -581,27 +606,40 @@ emit_evidence_if_requested() {
     fs.writeFileSync(outPath, JSON.stringify(payload), { mode: 0o600 });
   ' "$_ev_in" "$ev_tmp_dir/plan.json" "$runtime_commit" "$_iso_bool" \
     "$gate_status" "$gate_exit" "$build_status" "$build_exit" "$build_skip_reason" "$PLAN_HAS_BUILD"; then
-    rm -rf "$ev_tmp_dir" >/dev/null 2>&1 || true
-    ev_tmp_dir=""
+    _ev_cleanup_on_fail
     return 1
   fi
   if ! env -u NODE_OPTIONS -u NODE_PATH node "$ev_tmp_dir/verification/index.mjs" evidence --input "$_ev_in" >"$_ev_tmp"; then
-    rm -rf "$ev_tmp_dir" >/dev/null 2>&1 || true
-    ev_tmp_dir=""
+    _ev_cleanup_on_fail
     return 1
   fi
   _ev_parent=$(dirname "$evidence_out")
-  mkdir -p "$_ev_parent"
-  _ev_stage="${evidence_out}.tmp.$$"
-  if [ -L "$_ev_stage" ]; then
-    echo "verify-local-ci failed: refusing symlink staging path ($_ev_stage)" >&2
-    rm -rf "$ev_tmp_dir" >/dev/null 2>&1 || true
-    ev_tmp_dir=""
+  if ! mkdir -p "$_ev_parent"; then
+    echo "verify-local-ci failed: unable to create evidence parent directory ($_ev_parent)" >&2
+    _ev_cleanup_on_fail
     return 1
   fi
-  cp "$_ev_tmp" "$_ev_stage"
-  chmod 600 "$_ev_stage"
-  mv -f "$_ev_stage" "$evidence_out"
+  _ev_stage="${evidence_out}.tmp.$$"
+  if [ -L "$_ev_stage" ] || [ -d "$_ev_stage" ]; then
+    echo "verify-local-ci failed: refusing symlink or directory staging path ($_ev_stage)" >&2
+    _ev_cleanup_on_fail
+    return 1
+  fi
+  if ! cp "$_ev_tmp" "$_ev_stage"; then
+    echo "verify-local-ci failed: unable to stage evidence file ($_ev_stage)" >&2
+    _ev_cleanup_on_fail
+    return 1
+  fi
+  if ! chmod 600 "$_ev_stage"; then
+    echo "verify-local-ci failed: unable to set permissions on staged evidence file ($_ev_stage)" >&2
+    _ev_cleanup_on_fail
+    return 1
+  fi
+  if ! mv -f "$_ev_stage" "$evidence_out"; then
+    echo "verify-local-ci failed: unable to write evidence file ($evidence_out)" >&2
+    _ev_cleanup_on_fail
+    return 1
+  fi
   rm -rf "$ev_tmp_dir" >/dev/null 2>&1 || true
   ev_tmp_dir=""
 }
@@ -667,6 +705,7 @@ run_step() {
     fi
   fi
 
-  emit_evidence_if_requested || exit $?
+  # Call plainly so set -e remains active inside emit_evidence_if_requested ([9-F8]).
+  emit_evidence_if_requested
   exit 0
 }
