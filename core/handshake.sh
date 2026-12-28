@@ -11,6 +11,8 @@ CMD="${1:-help}"
 # ---------------------------------------------------------------------------
 _HS_LOADER=""
 _HS_EXTRACTED_DIR=""
+_HS_ORDERS_EVAL_DIR=""
+_HS_ORDERS_EVAL_OID=""
 _HS_CONFIG_REF=""
 _HS_CONFIG_LOADED=0
 
@@ -18,6 +20,11 @@ hs_cleanup_loader() {
   if [ -n "${_HS_EXTRACTED_DIR:-}" ]; then
     rm -rf "$_HS_EXTRACTED_DIR" >/dev/null 2>&1 || true
     _HS_EXTRACTED_DIR=""
+  fi
+  if [ -n "${_HS_ORDERS_EVAL_DIR:-}" ]; then
+    rm -rf "$_HS_ORDERS_EVAL_DIR" >/dev/null 2>&1 || true
+    _HS_ORDERS_EVAL_DIR=""
+    _HS_ORDERS_EVAL_OID=""
   fi
 }
 trap 'hs_cleanup_loader' EXIT
@@ -82,6 +89,102 @@ hs_extract_trusted_signal_codec() {
     return 0
   done
   return 2
+}
+
+# Extract trusted orders/index.mjs and its sibling contracts/index.mjs from the exact
+# same layout on <REF> into <DEST_DIR>. Never trusts caller-supplied overrides or candidate
+# branch code. Returns 0 on success, 2 when absent on <REF>, 1 on tamper/error.
+hs_extract_trusted_orders_evaluator() {
+  _htoe_ref="$1"
+  _htoe_dir="$2"
+  for _htoe_pair in \
+    "scripts/collab/orders/index.mjs:scripts/collab/contracts/index.mjs" \
+    "packages/orders/index.mjs:packages/contracts/index.mjs"
+  do
+    _htoe_o="${_htoe_pair%%:*}"
+    _htoe_c="${_htoe_pair#*:}"
+    _htoe_o_ls=$(GIT_NO_REPLACE_OBJECTS=1 git ls-tree "$_htoe_ref" -- "$_htoe_o" 2>/dev/null || true)
+    if [ -z "$_htoe_o_ls" ]; then
+      continue
+    fi
+    case "$_htoe_o_ls" in
+      '100644 blob '*|'100755 blob '*) ;;
+      *)
+        echo "=== ORDERS_EVALUATOR_UNAVAILABLE: refusing non-regular orders module on $_htoe_ref ($_htoe_o) ===" >&2
+        return 1 ;;
+    esac
+    _htoe_c_ls=$(GIT_NO_REPLACE_OBJECTS=1 git ls-tree "$_htoe_ref" -- "$_htoe_c" 2>/dev/null || true)
+    case "$_htoe_c_ls" in
+      '100644 blob '*|'100755 blob '*) ;;
+      *)
+        echo "=== ORDERS_EVALUATOR_UNAVAILABLE: trusted contracts module missing or non-regular on $_htoe_ref ($_htoe_c) ===" >&2
+        return 1 ;;
+    esac
+    mkdir -p "$_htoe_dir/orders" "$_htoe_dir/contracts" || return 1
+    chmod 700 "$_htoe_dir/orders" "$_htoe_dir/contracts" || return 1
+    if ! hs_extract_trusted_file "$_htoe_ref" "$_htoe_dir/orders/index.mjs" "$_htoe_o" >/dev/null; then
+      echo "=== ORDERS_EVALUATOR_UNAVAILABLE: unable to extract trusted orders module on $_htoe_ref ($_htoe_o) ===" >&2
+      return 1
+    fi
+    if ! hs_extract_trusted_file "$_htoe_ref" "$_htoe_dir/contracts/index.mjs" "$_htoe_c" >/dev/null; then
+      echo "=== ORDERS_EVALUATOR_UNAVAILABLE: unable to extract trusted contracts module on $_htoe_ref ($_htoe_c) ===" >&2
+      return 1
+    fi
+    chmod 600 "$_htoe_dir/orders/index.mjs" "$_htoe_dir/contracts/index.mjs" || return 1
+    return 0
+  done
+  return 2
+}
+
+hs_orders_trusted_ref_oid() {
+  _hotr_base="${HS_DEFAULT_BRANCH:-main}"
+  _hotr_remote_ref="refs/remotes/origin/${_hotr_base}"
+  _hotr_ref=""
+  if GIT_NO_REPLACE_OBJECTS=1 git rev-parse --verify -q "${_hotr_remote_ref}^{commit}" >/dev/null 2>&1; then
+    _hotr_ref="$_hotr_remote_ref"
+  elif GIT_NO_REPLACE_OBJECTS=1 git rev-parse --verify -q "HEAD^{commit}" >/dev/null 2>&1; then
+    _hotr_ref="HEAD"
+  else
+    echo "=== ORDERS_EVALUATOR_UNAVAILABLE: no trusted Git ref (${_hotr_remote_ref} or HEAD) available ===" >&2
+    return 1
+  fi
+  GIT_NO_REPLACE_OBJECTS=1 git rev-parse --verify -q "${_hotr_ref}^{commit}" || {
+    echo "=== ORDERS_EVALUATOR_UNAVAILABLE: unable to resolve trusted ref ${_hotr_ref} ===" >&2
+    return 1
+  }
+}
+
+hs_ensure_orders_evaluator() {
+  _heoe_oid=$(hs_orders_trusted_ref_oid) || return 1
+  if [ -n "${_HS_ORDERS_EVAL_DIR:-}" ] && [ "${_HS_ORDERS_EVAL_OID:-}" = "$_heoe_oid" ] && [ -f "$_HS_ORDERS_EVAL_DIR/orders/index.mjs" ] && [ -f "$_HS_ORDERS_EVAL_DIR/contracts/index.mjs" ]; then
+    return 0
+  fi
+  if [ -n "${_HS_ORDERS_EVAL_DIR:-}" ]; then
+    rm -rf "$_HS_ORDERS_EVAL_DIR" >/dev/null 2>&1 || true
+    _HS_ORDERS_EVAL_DIR=""
+    _HS_ORDERS_EVAL_OID=""
+  fi
+  _heoe_dir=$(mktemp -d "${TMPDIR:-/tmp}/aiwf-orders-eval.XXXXXX") || {
+    echo '=== ORDERS_EVALUATOR_UNAVAILABLE: cannot create temp dir for orders evaluator ===' >&2
+    return 1
+  }
+  chmod 700 "$_heoe_dir" || {
+    rm -rf "$_heoe_dir"
+    echo '=== ORDERS_EVALUATOR_UNAVAILABLE: cannot secure temp dir for orders evaluator ===' >&2
+    return 1
+  }
+  _heoe_rc=0
+  hs_extract_trusted_orders_evaluator "$_heoe_oid" "$_heoe_dir" || _heoe_rc=$?
+  if [ "$_heoe_rc" -ne 0 ]; then
+    rm -rf "$_heoe_dir"
+    if [ "$_heoe_rc" -eq 2 ]; then
+      echo "=== ORDERS_EVALUATOR_UNAVAILABLE: trusted orders evaluator unavailable on ${_heoe_oid} ===" >&2
+    fi
+    return 1
+  fi
+  _HS_ORDERS_EVAL_DIR="$_heoe_dir"
+  _HS_ORDERS_EVAL_OID="$_heoe_oid"
+  return 0
 }
 
 hs_ensure_loader() {
@@ -4233,25 +4336,54 @@ ${_body_msg}"
   return 1
 }
 
-# Single-pass, self-contained POSIX snapshot evaluator (zero external files, zero per-order network calls).
-# Mirrors core/order-priority.mjs:
-#   - policy.fixedP0Ids (exact, no suffix) fixed P0
-#   - policy.newPriorityRuleMinId+ declared value (no downgrade); missing/invalid/duplicate -> P2 + warning
-#   - earlier legacy IDs P0->P1, P1->P2, P2->P3, P3->P3; missing/invalid/duplicate -> P2 + warning
-#   - DONE/CANCELLED historical (no downgrade, no warning, no inheritance/propagation)
-#   - Recursive inheritance from active (NEW/CLAIMED) successors; tie-break (rank, rootId, hops, viaId)
-#   - Cycle detection (incl. self-loops) and direct/transitive dead-blocked detection for NEW orders
+# Single-pass queue snapshot delegated to the trusted orders/index.mjs evaluator
+# extracted from the trusted base Git ref (zero per-order network calls, fail-closed).
 # Emits 30 tab-separated columns sorted globally by (effectivePriority asc, naturalId asc), then DONE/CANCELLED.
 # Columns:
 #   1:id 2:state 3:branch 4:after 5:workflow 6:b_out 7:b_status 8:r_out 9:r_status
 #   10:b_model 11:r_model 12:decl_status 13:decl_val 14:base_eff 15:eff 16:origin 17:warn
 #   18:inh_from 19:inh_via 20:block_reason 21:is_dead 22:b_global_elig 23:r_global_elig
 #   24:b_role_elig 25:r_role_elig 26:global_rank 27:b_rank 28:r_rank 29:b_assigned 30:r_assigned
+# Emit captured snapshot rows only when non-empty so awk never sees a phantom blank row.
+emit_snapshot_rows() {
+  [ -n "${1:-}" ] && printf '%s\n' "$1" || true
+}
+
 queue_snapshot_rows() {
   _qs_tip="$1"
   _qs_agent="${2:-}"
   [ -n "$_qs_tip" ] || return 0
-  {
+  command -v node >/dev/null 2>&1 || {
+    echo '=== ORDERS_EVALUATOR_UNAVAILABLE: node is required to evaluate queue priority ===' >&2
+    return 1
+  }
+  _qs_eval_dir="${_HS_ORDERS_EVAL_DIR:-}"
+  _qs_own_dir=""
+  if [ -z "$_qs_eval_dir" ] || [ ! -f "$_qs_eval_dir/orders/index.mjs" ] || [ ! -f "$_qs_eval_dir/contracts/index.mjs" ]; then
+    _qs_ref_oid=$(hs_orders_trusted_ref_oid) || return 1
+    _qs_own_dir=$(mktemp -d "${TMPDIR:-/tmp}/aiwf-orders-eval.XXXXXX") || {
+      echo '=== ORDERS_EVALUATOR_UNAVAILABLE: cannot create temp dir for orders evaluator ===' >&2
+      return 1
+    }
+    chmod 700 "$_qs_own_dir" || {
+      rm -rf "$_qs_own_dir"
+      echo '=== ORDERS_EVALUATOR_UNAVAILABLE: cannot secure temp dir for orders evaluator ===' >&2
+      return 1
+    }
+    _qs_ext_rc=0
+    hs_extract_trusted_orders_evaluator "$_qs_ref_oid" "$_qs_own_dir" || _qs_ext_rc=$?
+    if [ "$_qs_ext_rc" -ne 0 ]; then
+      rm -rf "$_qs_own_dir"
+      if [ "$_qs_ext_rc" -eq 2 ]; then
+        echo "=== ORDERS_EVALUATOR_UNAVAILABLE: trusted orders evaluator unavailable on ${_qs_ref_oid} ===" >&2
+      fi
+      return 1
+    fi
+    _qs_eval_dir="$_qs_own_dir"
+  fi
+  _qs_sentinel="__AIWF_ORDERS_SNAP_OK:${_qs_tip}"
+  _qs_rc=0
+  _qs_raw=$({
     git ls-tree --name-only "$_qs_tip" orders/ 2>/dev/null \
       | sed -n 's#^orders/\([^/]*\)\.md$#\1#p' \
       | awk '{ print "ID\t" $0 }'
@@ -4259,461 +4391,47 @@ queue_snapshot_rows() {
       '^(TITLE|BRANCH|BASE|AFTER|PRIORITY|WORKFLOW|BUILDER|REVIEWER|BUILDER_MODEL|MODEL|REVIEWER_MODEL|REVIEW_MODEL|COMPLEXITY|RISK|MERGE_POLICY|DEPLOY):|^## ' \
       "$_qs_tip" -- 'orders/*.md' 2>/dev/null || true
     git log --format='LOG%x09%H %s' "$_qs_tip" 2>/dev/null || true
-  } | LC_ALL=C awk -v tip="$_qs_tip" -v agent="$_qs_agent" -v fixed_p0_csv="$HS_FIXED_P0_IDS" -v new_pri_min="$HS_NEW_PRIORITY_RULE_MIN_ID" -v agents_re="$HS_ALLOWED_AGENTS_RE" '
-    function trim(s) {
-      sub(/\r$/, "", s)
-      sub(/^[ \t]+/, "", s)
-      sub(/[ \t]+$/, "", s)
-      return s
-    }
-    function sanitize_tab(s) {
-      gsub(/\t/, " ", s)
-      gsub(/\r/, "", s)
-      return s
-    }
-    function clean_id(s) {
-      s = trim(s)
-      sub(/^#/, "", s)
-      return s
-    }
-    function pri_rank(p) {
-      if (p == "P0") return 0
-      if (p == "P1") return 1
-      if (p == "P2") return 2
-      if (p == "P3") return 3
-      return 99
-    }
-    function cmp_id(a, b,    sa, sb, ha, hb, la, lb, na, nb, sufa, sufb) {
-      sa = clean_id(a); sb = clean_id(b)
-      ha = match(sa, /^[0-9]+/); la = RLENGTH
-      hb = match(sb, /^[0-9]+/); lb = RLENGTH
-      if (ha > 0 && hb > 0) {
-        na = substr(sa, 1, la) + 0
-        nb = substr(sb, 1, lb) + 0
-        if (na != nb) return (na < nb ? -1 : 1)
-        sufa = substr(sa, la + 1)
-        sufb = substr(sb, lb + 1)
-        if (("#" sufa) != ("#" sufb)) return (("#" sufa) < ("#" sufb) ? -1 : 1)
-        if (("#" sa) != ("#" sb)) return (("#" sa) < ("#" sb) ? -1 : 1)
-        return 0
-      }
-      if (ha > 0) return -1
-      if (hb > 0) return 1
-      if (("#" sa) < ("#" sb)) return -1
-      if (("#" sa) > ("#" sb)) return 1
-      return 0
-    }
-    function dfs_cycle(start_id, cur_id, path,    k, dep, d_st, res_path) {
-      if (state[cur_id] == "DONE" || state[cur_id] == "CANCELLED") return ""
-      for (k = 1; k <= after_cnt[cur_id]; k++) {
-        dep = after_dep[cur_id, k]
-        if (("#" dep) == ("#" start_id)) return path " → #" start_id
-        if (!(dep in exists)) continue
-        d_st = state[dep]
-        if (d_st == "DONE" || d_st == "CANCELLED") continue
-        if (vis[dep] == visit_gen) continue
-        vis[dep] = visit_gen
-        res_path = dfs_cycle(start_id, dep, path " → #" dep)
-        if (res_path != "") return res_path
-      }
-      return ""
-    }
-    function join_list(arr, cnt, prefix,    i, out) {
-      out = ""
-      for (i = 1; i <= cnt; i++) {
-        out = (out == "" ? prefix arr[i] : out ", " prefix arr[i])
-      }
-      return out
-    }
-    function sort_ids_by_id(arr, cnt,    i, j, tmp) {
-      for (i = 2; i <= cnt; i++) {
-        tmp = arr[i]
-        j = i - 1
-        while (j >= 1 && cmp_id(arr[j], tmp) > 0) {
-          arr[j + 1] = arr[j]
-          j--
-        }
-        arr[j + 1] = tmp
-      }
-    }
-    function sort_active_by_pri(arr, cnt,    i, j, tmp, tr, jr) {
-      for (i = 2; i <= cnt; i++) {
-        tmp = arr[i]
-        tr = eff_rank[tmp]
-        j = i - 1
-        while (j >= 1) {
-          jr = eff_rank[arr[j]]
-          if (jr > tr || (jr == tr && cmp_id(arr[j], tmp) > 0)) {
-            arr[j + 1] = arr[j]
-            j--
-          } else {
-            break
-          }
-        }
-        arr[j + 1] = tmp
-      }
-    }
-    BEGIN {
-      prefix = tip ":orders/"
-      plen = length(prefix)
-      id_cnt = 0
-      visit_gen = 0
-      fn_p0 = split(fixed_p0_csv, p0_arr, ",")
-      for (pi = 1; pi <= fn_p0; pi++) {
-        gsub(/^[ 	]+|[ 	]+$/, "", p0_arr[pi])
-        if (p0_arr[pi] != "") fixed_p0[p0_arr[pi]] = 1
-      }
-      if (new_pri_min == "" || new_pri_min + 0 < 1) new_pri_min = 1
-    }
-    substr($0, 1, 3) == "ID\t" {
-      id = substr($0, 4)
-      if (id != "" && !(id in exists)) {
-        exists[id] = 1
-        id_cnt++
-        ids[id_cnt] = id
-        state[id] = "NEW"
-      }
-      next
-    }
-    substr($0, 1, 4) == "LOG\t" {
-      msg = substr($0, 5)
-      sub(/\r$/, "", msg)
-      sub(/[ \t]+$/, "", msg)
-      nf = split(msg, tok, /[ \t]+/)
-      if (nf < 3) next
-      sha = tok[1]; tag = tok[2]; cid = tok[3]
-      if (!(cid in exists)) next
-      if (!(cid in state_done)) {
-        if (tag == "[ORDER:DONE]") { state[cid] = "DONE"; state_done[cid] = 1 }
-        else if (tag == "[ORDER:CANCEL]") { state[cid] = "CANCELLED"; state_done[cid] = 1 }
-        else if (tag == "[ORDER:BLOCKED]") { state[cid] = "BLOCKED"; state_done[cid] = 1 }
-        else if (tag == "[ORDER:CLAIM]" || tag == "[ORDER:TAKEOVER]") { state[cid] = "CLAIMED"; state_done[cid] = 1 }
-        else if (tag == "[ORDER:RELEASE]" && tok[4] == "role=builder") { state[cid] = "NEW"; state_done[cid] = 1 }
-        else if (tag == "[ORDER:AMEND]" && tok[5] ~ /^state=(NEW|CLAIMED)$/) { state[cid] = substr(tok[5], 7); state_done[cid] = 1 }
-      }
-      if (!(cid in b_done)) {
-        if (tag == "[ORDER:RELEASE]" && tok[4] == "role=builder") { b_done[cid] = 1 }
-        else if (tag == "[ORDER:TAKEOVER]" && tok[4] == "role=builder") {
-          b_owner[cid] = (tok[5] ~ ("^agent=(" agents_re ")$") ? substr(tok[5], 7) : "unknown")
-          b_status[cid] = "STARTED"; b_done[cid] = 1
-        } else if (tag == "[ORDER:START]" && tok[4] == "role=builder") {
-          b_owner[cid] = substr(tok[5], 7)
-          b_status[cid] = "STARTED"; b_done[cid] = 1
-        } else if (tag == "[ORDER:CLAIM]") {
-          b_owner[cid] = (tok[4] ~ ("^agent=(" agents_re ")$") ? substr(tok[4], 7) : "unknown")
-          b_status[cid] = (nf == 5 && tok[5] == "pending" ? "PENDING" : "LEGACY")
-          b_done[cid] = 1
-        }
-      }
-      if (!(cid in r_done)) {
-        if (tag == "[ORDER:RELEASE]" && tok[4] == "role=reviewer") { r_done[cid] = 1 }
-        else if (tag == "[ORDER:TAKEOVER]" && tok[4] == "role=reviewer") {
-          r_owner[cid] = (tok[5] ~ ("^agent=(" agents_re ")$") ? substr(tok[5], 7) : "unknown")
-          r_status[cid] = "STARTED"; r_done[cid] = 1
-        } else if (tag == "[ORDER:START]" && tok[4] == "role=reviewer") {
-          r_owner[cid] = substr(tok[5], 7)
-          r_status[cid] = "STARTED"; r_done[cid] = 1
-        } else if (tag == "[ORDER:REVIEWER]") {
-          r_owner[cid] = (tok[4] ~ ("^agent=(" agents_re ")$") ? substr(tok[4], 7) : "unknown")
-          r_status[cid] = (nf == 5 && tok[5] == "pending" ? "PENDING" : "LEGACY")
-          r_done[cid] = 1
-        }
-      }
-      if (tag == "[ORDER:START]" && tok[4] == "role=builder" && tok[5] ~ /^agent=/) b_eng[cid SUBSEP substr(tok[5], 7)] = 1
-      if (tag == "[ORDER:START]" && tok[4] == "role=reviewer" && tok[5] ~ /^agent=/) r_eng[cid SUBSEP substr(tok[5], 7)] = 1
-      if (tag == "[ORDER:TAKEOVER]" && tok[4] == "role=builder") {
-        if (tok[5] ~ /^agent=/) b_eng[cid SUBSEP substr(tok[5], 7)] = 1
-        if (tok[6] ~ /^from=/) b_eng[cid SUBSEP substr(tok[6], 6)] = 1
-      }
-      if (tag == "[ORDER:TAKEOVER]" && tok[4] == "role=reviewer") {
-        if (tok[5] ~ /^agent=/) r_eng[cid SUBSEP substr(tok[5], 7)] = 1
-        if (tok[6] ~ /^from=/) r_eng[cid SUBSEP substr(tok[6], 6)] = 1
-      }
-      if (tag == "[ORDER:CLAIM]" && nf == 4 && tok[4] ~ /^agent=/) b_eng[cid SUBSEP substr(tok[4], 7)] = 1
-      if (tag == "[ORDER:REVIEWER]" && nf == 4 && tok[4] ~ /^agent=/) r_eng[cid SUBSEP substr(tok[4], 7)] = 1
-      next
-    }
-    substr($0, 1, plen) == prefix {
-      rest = substr($0, plen + 1)
-      pos = index(rest, ".md:")
-      if (pos <= 0) next
-      id = substr(rest, 1, pos - 1)
-      if (index(id, "/") > 0 || !(id in exists)) next
-      line = substr(rest, pos + 4)
-      sub(/\r$/, "", line)
-      if (in_body[id]) next
-      if (line ~ /^## /) { in_body[id] = 1; next }
-      colon = index(line, ":")
-      if (colon <= 0) next
-      key = substr(line, 1, colon - 1)
-      val = sanitize_tab(trim(substr(line, colon + 1)))
-      if (key == "PRIORITY") {
-        pri_cnt[id]++
-        if (pri_cnt[id] == 1) pri_raw[id] = val
-        else pri_raw[id] = pri_raw[id] " | " val
-      } else if (key == "BRANCH") hdr_branch[id] = val
-      else if (key == "AFTER") hdr_after[id] = val
-      else if (key == "WORKFLOW") hdr_wf[id] = val
-      else if (key == "BUILDER") { hdr_b[id] = val; hdr_fixed[id] = 1 }
-      else if (key == "REVIEWER") { hdr_r[id] = val; hdr_fixed[id] = 1 }
-      else if (key == "BUILDER_MODEL" || key == "MODEL") hdr_bm[id] = toupper(val)
-      else if (key == "REVIEWER_MODEL" || key == "REVIEW_MODEL") hdr_rm[id] = toupper(val)
-      next
+  } | env -u NODE_OPTIONS -u NODE_PATH -u HS_ORDER_EVALUATOR node "$_qs_eval_dir/orders/index.mjs" snapshot \
+    --tip "$_qs_tip" \
+    --agent "$_qs_agent" \
+    --fixed-p0 "$HS_FIXED_P0_IDS" \
+    --new-priority-min-id "$HS_NEW_PRIORITY_RULE_MIN_ID" \
+    --agents-re "$HS_ALLOWED_AGENTS_RE" \
+    --sentinel "$_qs_sentinel" \
+    --format tsv) || _qs_rc=$?
+  [ -z "$_qs_own_dir" ] || rm -rf "$_qs_own_dir"
+  if [ "$_qs_rc" -ne 0 ]; then
+    return "$_qs_rc"
+  fi
+  if [ -z "$_qs_raw" ]; then
+    echo '=== ORDERS_EVALUATOR_UNAVAILABLE: orders evaluator exited 0 with empty output ===' >&2
+    return 1
+  fi
+  printf '%s\n' "$_qs_raw" | LC_ALL=C awk -v sentinel="$_qs_sentinel" '
+    {
+      lines[NR] = $0
     }
     END {
-      sort_ids_by_id(ids, id_cnt)
-      for (i = 1; i <= id_cnt; i++) {
-        id = ids[i]
-        # Parse AFTER list (deduplicated exact IDs)
-        after_cnt[id] = 0
-        after_norm[id] = ""
-        if (hdr_after[id] != "") {
-          raw_n = split(hdr_after[id], raw_parts, ",")
-          for (j = 1; j <= raw_n; j++) {
-            d = clean_id(raw_parts[j])
-            if (d == "" || d == "-" || ((id SUBSEP d) in seen_dep)) continue
-            seen_dep[id SUBSEP d] = 1
-            after_cnt[id]++
-            after_dep[id, after_cnt[id]] = d
-            after_norm[id] = (after_norm[id] == "" ? d : after_norm[id] "," d)
-          }
-        }
-        # Parse declared PRIORITY
-        if (pri_cnt[id] == 0) {
-          d_stat[id] = "missing"; d_val[id] = ""
-        } else if (pri_cnt[id] > 1) {
-          d_stat[id] = "duplicate"; d_val[id] = ""
-        } else if (pri_raw[id] ~ /^P[0-3]$/) {
-          d_stat[id] = "valid"; d_val[id] = pri_raw[id]
-        } else {
-          d_stat[id] = "invalid"; d_val[id] = ""
-        }
-        # Compute base effective priority
-        st = state[id]
-        has_num = match(id, /^[0-9]+/)
-        id_num = (has_num > 0 ? substr(id, 1, RLENGTH) + 0 : -1)
-        id_suf = (has_num > 0 ? substr(id, RLENGTH + 1) : id)
-        issue_txt = (d_stat[id] == "missing" ? "missing PRIORITY header, defaulting to P2" : (d_stat[id] == "duplicate" ? "duplicate PRIORITY header (" pri_raw[id] "), defaulting to P2" : "invalid PRIORITY header (" (pri_raw[id] == "" ? "empty" : pri_raw[id]) "), defaulting to P2"))
-        p_warn[id] = ""
-        if (st == "DONE" || st == "CANCELLED") {
-          base_eff[id] = (d_stat[id] == "valid" ? d_val[id] : "")
-          p_orig[id] = "historical"
-        } else if (id in fixed_p0) {
-          base_eff[id] = "P0"
-          p_orig[id] = "fixed_p0"
-        } else if (has_num > 0 && id_num >= (new_pri_min + 0)) {
-          if (d_stat[id] == "valid") {
-            base_eff[id] = d_val[id]; p_orig[id] = "declared"
-          } else {
-            base_eff[id] = "P2"; p_orig[id] = "invalid_fallback"; p_warn[id] = issue_txt
-          }
-        } else {
-          if (d_stat[id] == "valid") {
-            if (d_val[id] == "P0") { base_eff[id] = "P1"; p_orig[id] = "legacy_downgraded" }
-            else if (d_val[id] == "P1") { base_eff[id] = "P2"; p_orig[id] = "legacy_downgraded" }
-            else if (d_val[id] == "P2") { base_eff[id] = "P3"; p_orig[id] = "legacy_downgraded" }
-            else { base_eff[id] = "P3"; p_orig[id] = "legacy_kept" }
-          } else {
-            base_eff[id] = "P2"; p_orig[id] = "legacy_fallback"; p_warn[id] = issue_txt
-          }
-        }
-        eff_p[id] = base_eff[id]
-        eff_rank[id] = pri_rank(base_eff[id])
-        eff_inh[id] = 0
-        eff_root[id] = (base_eff[id] != "" ? id : "")
-        eff_via[id] = ""
-        eff_hops[id] = 0
+      if (NR < 1) exit 1
+      expected = sentinel ":" (NR - 1)
+      if (lines[NR] != expected) exit 1
+      for (i = 1; i < NR; i++) {
+        if (split(lines[i], _c, "\t") != 30) exit 1
       }
-
-      # 1. Cycle detection on unfinished non-cancelled nodes
-      max_passes = id_cnt + 1
-      for (i = 1; i <= id_cnt; i++) {
-        id = ids[i]
-        if (state[id] == "DONE" || state[id] == "CANCELLED") continue
-        visit_gen++
-        cp = dfs_cycle(id, id, "#" id)
-        if (cp != "") {
-          in_cycle[id] = 1
-          cycle_path[id] = cp
-        }
+      for (i = 1; i < NR; i++) {
+        print lines[i]
       }
-
-      # 2. Direct & transitive dead-blocked detection for NEW orders
-      for (i = 1; i <= id_cnt; i++) {
-        id = ids[i]
-        st = state[id]
-        if (st == "BLOCKED" || st == "CANCELLED") is_dead[id] = 1
-        else if (st == "DONE" || st == "CLAIMED") is_dead[id] = 0
-        else {
-          dead = (in_cycle[id] ? 1 : 0)
-          for (k = 1; k <= after_cnt[id]; k++) {
-            d = after_dep[id, k]
-            if (!(d in exists) || state[d] == "BLOCKED" || state[d] == "CANCELLED" || in_cycle[d]) {
-              dead = 1; break
-            }
-          }
-          is_dead[id] = dead
-        }
-      }
-      for (pass = 0; pass < max_passes; pass++) {
-        changed = 0
-        for (i = 1; i <= id_cnt; i++) {
-          id = ids[i]
-          if (state[id] != "NEW" || is_dead[id]) continue
-          for (k = 1; k <= after_cnt[id]; k++) {
-            d = after_dep[id, k]
-            if ((d in exists) && state[d] == "NEW" && is_dead[d]) {
-              is_dead[id] = 1; changed = 1; break
-            }
-          }
-        }
-        if (!changed) break
-      }
-
-      # 3. Fixed-point recursive priority inheritance (dead-blocked NEW successors propagate only to BLOCKED deps)
-      for (pass = 0; pass < max_passes; pass++) {
-        changed = 0
-        for (i = 1; i <= id_cnt; i++) {
-          sid = ids[i]
-          if (eff_p[sid] == "" || eff_root[sid] == "") continue
-          if (state[sid] != "NEW" && state[sid] != "CLAIMED") continue
-          for (k = 1; k <= after_cnt[sid]; k++) {
-            did = after_dep[sid, k]
-            if (("#" did) == ("#" sid) || !(did in exists)) continue
-            if (state[did] == "DONE" || state[did] == "CANCELLED") continue
-            if (is_dead[sid] && state[did] != "BLOCKED") continue
-            if (("#" eff_root[sid]) == ("#" did)) continue
-            nh = eff_hops[sid] + 1
-            upd = 0
-            if (eff_rank[sid] < eff_rank[did]) {
-              upd = 1
-            } else if (eff_rank[sid] == eff_rank[did] && eff_inh[did]) {
-              rc = cmp_id(eff_root[sid], eff_root[did])
-              if (rc < 0) upd = 1
-              else if (rc == 0) {
-                if (nh < eff_hops[did]) upd = 1
-                else if (nh == eff_hops[did] && cmp_id(sid, eff_via[did]) < 0) upd = 1
-              }
-            }
-            if (upd) {
-              eff_rank[did] = eff_rank[sid]
-              eff_p[did] = eff_p[sid]
-              eff_inh[did] = 1
-              eff_root[did] = eff_root[sid]
-              eff_via[did] = sid
-              eff_hops[did] = nh
-              changed = 1
-            }
-          }
-        }
-        if (!changed) break
-      }
-
-      # 4. Evaluate role assignment, eligibility, and block reasons
-      act_cnt = 0; hist_cnt = 0
-      for (i = 1; i <= id_cnt; i++) {
-        id = ids[i]
-        st = state[id]
-        wf = hdr_wf[id]
-        open_r = ((wf == "CROSS" || wf == "CRITICAL") && !hdr_fixed[id])
-        b_out[id] = (open_r ? (b_owner[id] != "" ? b_owner[id] : "OPEN") : (hdr_b[id] != "" ? hdr_b[id] : "-"))
-        r_out[id] = (open_r ? (r_owner[id] != "" ? r_owner[id] : "OPEN") : (hdr_r[id] != "" ? hdr_r[id] : "-"))
-        b_st[id] = (open_r ? (b_status[id] != "" ? b_status[id] : "OPEN") : (hdr_b[id] != "" ? "FIXED" : "OPEN"))
-        r_st[id] = (open_r ? (r_status[id] != "" ? r_status[id] : "OPEN") : (hdr_r[id] != "" ? "FIXED" : "OPEN"))
-        bm[id] = (hdr_bm[id] != "" ? hdr_bm[id] : "-")
-        rm[id] = (hdr_rm[id] != "" ? hdr_rm[id] : bm[id])
-
-        # assigned_order parity
-        b_asgn[id] = 0; r_asgn[id] = 0
-        if (open_r) {
-          if (agent != "") {
-            if (r_owner[id] != "unknown" && r_owner[id] != agent && !((id SUBSEP agent) in r_eng) && (b_owner[id] == "" || b_owner[id] == agent)) b_asgn[id] = 1
-            if (b_owner[id] != "unknown" && b_owner[id] != agent && !((id SUBSEP agent) in b_eng) && (r_owner[id] == "" || r_owner[id] == agent)) r_asgn[id] = 1
-          }
-        } else if (hdr_b[id] == "" && hdr_r[id] == "" && wf == "") {
-          if (agent == "") { b_asgn[id] = 1; r_asgn[id] = 1 }
-        } else if (agent != "") {
-          if (agent == hdr_b[id]) b_asgn[id] = 1
-          if (wf != "SWARM" && agent == hdr_r[id]) r_asgn[id] = 1
-        }
-
-        m_cnt = 0; cyc_cnt = 0; can_cnt = 0; blk_cnt = 0; w_cnt = 0; unmet_cnt = 0
-        for (k = 1; k <= after_cnt[id]; k++) {
-          d = after_dep[id, k]
-          if (!(d in exists)) { m_arr[++m_cnt] = d; unmet_cnt++ }
-          else if (state[d] == "DONE") { }
-          else if (state[d] == "CANCELLED") { can_arr[++can_cnt] = d; unmet_cnt++ }
-          else if (state[d] == "BLOCKED") { blk_arr[++blk_cnt] = d; unmet_cnt++ }
-          else {
-            unmet_cnt++
-            if (in_cycle[d]) cyc_arr[++cyc_cnt] = d
-            else w_arr[++w_cnt] = d
-          }
-        }
-        reason = ""
-        if (st == "BLOCKED") reason = "blocked"
-        else if (st == "CANCELLED") reason = "cancelled"
-        else if (st == "NEW") {
-          if (m_cnt > 0) reason = (reason == "" ? "" : reason "; ") "missing dep " join_list(m_arr, m_cnt, "#")
-          if (in_cycle[id]) reason = (reason == "" ? "" : reason "; ") "dependency cycle " cycle_path[id]
-          else if (cyc_cnt > 0) reason = (reason == "" ? "" : reason "; ") "dep in cycle " join_list(cyc_arr, cyc_cnt, "#")
-          if (can_cnt > 0) reason = (reason == "" ? "" : reason "; ") "dep cancelled " join_list(can_arr, can_cnt, "#")
-          if (blk_cnt > 0) reason = (reason == "" ? "" : reason "; ") "dep blocked " join_list(blk_arr, blk_cnt, "#")
-          if (w_cnt > 0) reason = (reason == "" ? "" : reason "; ") "waiting on " join_list(w_arr, w_cnt, "#")
-        }
-        blk_reason[id] = reason
-
-        b_glob[id] = (st == "NEW" && unmet_cnt == 0 && !in_cycle[id] ? 1 : 0)
-        r_glob[id] = (st == "CLAIMED" && r_owner[id] == "" && wf != "SWARM" ? 1 : 0)
-        b_elig[id] = (b_glob[id] && b_asgn[id] ? 1 : 0)
-        r_elig[id] = (r_glob[id] && r_asgn[id] ? 1 : 0)
-
-        if (st != "DONE" && st != "CANCELLED") act_ids[++act_cnt] = id
-        else hist_ids[++hist_cnt] = id
-      }
-
-      sort_active_by_pri(act_ids, act_cnt)
-      sort_ids_by_id(hist_ids, hist_cnt)
-      b_rk = 0; r_rk = 0
-      for (i = 1; i <= act_cnt; i++) {
-        id = act_ids[i]
-        g_rank[id] = i
-        if (b_glob[id]) b_rank[id] = ++b_rk
-        if (r_glob[id]) r_rank[id] = ++r_rk
-        print_row(id)
-      }
-      for (i = 1; i <= hist_cnt; i++) {
-        print_row(hist_ids[i])
-      }
-    }
-    function print_row(id,    ds, dv, be, ep, orig, wn, inf, inv, br, gr, brk, rrk) {
-      ds = d_stat[id]
-      if (ds == "valid") dv = d_val[id]
-      else if (ds == "missing") dv = "MISSING"
-      else if (ds == "duplicate") dv = "DUPLICATE:" pri_raw[id]
-      else dv = "INVALID:" (pri_raw[id] == "" ? "EMPTY" : pri_raw[id])
-      be = (base_eff[id] != "" ? base_eff[id] : "-")
-      ep = (eff_p[id] != "" ? eff_p[id] : "-")
-      orig = p_orig[id]
-      wn = (p_warn[id] != "" ? p_warn[id] : "-")
-      inf = (eff_inh[id] ? eff_root[id] : "NONE")
-      inv = (eff_inh[id] ? eff_via[id] : "NONE")
-      br = (blk_reason[id] != "" ? blk_reason[id] : "NONE")
-      gr = (g_rank[id] != "" ? g_rank[id] : "-")
-      brk = (b_rank[id] != "" ? b_rank[id] : "-")
-      rrk = (r_rank[id] != "" ? r_rank[id] : "-")
-      printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%d\t%d\t%d\t%d\t%d\t%s\t%s\t%s\t%d\t%d\n", \
-        id, state[id], (hdr_branch[id] != "" ? hdr_branch[id] : "-"), (after_norm[id] != "" ? after_norm[id] : ""), \
-        (hdr_wf[id] != "" ? hdr_wf[id] : "-"), b_out[id], b_st[id], r_out[id], r_st[id], bm[id], rm[id], \
-        ds, dv, be, ep, orig, wn, inf, inv, br, is_dead[id], b_glob[id], r_glob[id], b_elig[id], r_elig[id], \
-        gr, brk, rrk, b_asgn[id], r_asgn[id]
-    }'
+    }' || {
+    echo '=== ORDERS_EVALUATOR_UNAVAILABLE: orders evaluator returned invalid or incomplete snapshot output ===' >&2
+    return 1
+  }
 }
 
 # next_order_id <TIP> <builder|reviewer> [TARGET_ID] -> first eligible id sorted by effective priority, then natural ID
 next_order_id() {
   _tip="$1"; _role="$2"; _target="${3:-}"
-  queue_snapshot_rows "$_tip" "$HS_AGENT" | LC_ALL=C awk -F'\t' -v role="$_role" -v target="$_target" '
+  _no_rows=$(queue_snapshot_rows "$_tip" "$HS_AGENT") || return 1
+  emit_snapshot_rows "$_no_rows" | LC_ALL=C awk -F'\t' -v role="$_role" -v target="$_target" '
     target != "" && ("#" $1) != ("#" target) { next }
     role == "builder" && $24 == 1 { print $1; exit }
     role == "reviewer" && $25 == 1 { print $1; exit }'
@@ -4722,7 +4440,8 @@ next_order_id() {
 # queue_has_future_work <TIP> <builder|reviewer> -> exit 0 if non-dead work may still arrive for this role.
 queue_has_future_work() {
   _tip="$1"; _role="$2"
-  queue_snapshot_rows "$_tip" "$HS_AGENT" | LC_ALL=C awk -F'\t' -v role="$_role" '
+  _qfw_rows=$(queue_snapshot_rows "$_tip" "$HS_AGENT") || exit 1
+  emit_snapshot_rows "$_qfw_rows" | LC_ALL=C awk -F'\t' -v role="$_role" '
     role == "builder" && $2 == "NEW" && $29 == 1 && $21 == 0 { found = 1; exit }
     role == "reviewer" && (($2 == "NEW" && $30 == 1 && $21 == 0) || ($2 == "CLAIMED" && $30 == 1 && $23 == 1)) { found = 1; exit }
     END { exit !found }'
@@ -4731,7 +4450,8 @@ queue_has_future_work() {
 # queue_has_active_work <TIP> -> exit 0 while any non-dead NEW or CLAIMED order remains.
 queue_has_active_work() {
   _tip="$1"
-  queue_snapshot_rows "$_tip" "$HS_AGENT" | LC_ALL=C awk -F'\t' -v agent="$HS_AGENT" -v role="${ROLE:-builder}" '
+  _qaw_rows=$(queue_snapshot_rows "$_tip" "$HS_AGENT") || exit 1
+  emit_snapshot_rows "$_qaw_rows" | LC_ALL=C awk -F'\t' -v agent="$HS_AGENT" -v role="${ROLE:-builder}" '
     agent != "" && ((role == "builder" && $29 != 1) || (role == "reviewer" && $30 != 1)) { next }
     $2 == "CLAIMED" || ($2 == "NEW" && $21 == 0) { found = 1; exit }
     END { exit !found }'
@@ -4740,7 +4460,8 @@ queue_has_active_work() {
 # print_order_priority_meta <TIP> <ID> -> prints declared/effective/origin/inheritance/warning/rank/block reason lines
 print_order_priority_meta() {
   _pm_tip="$1"; _pm_id="$2"
-  queue_snapshot_rows "$_pm_tip" "$HS_AGENT" | LC_ALL=C awk -F'\t' -v id="$_pm_id" '
+  _pm_rows=$(queue_snapshot_rows "$_pm_tip" "$HS_AGENT") || exit 1
+  emit_snapshot_rows "$_pm_rows" | LC_ALL=C awk -F'\t' -v id="$_pm_id" '
     ("#" $1) == ("#" id) {
       print "DECLARED_PRIORITY: " $13
       print "EFFECTIVE_PRIORITY: " $15
@@ -4762,7 +4483,8 @@ print_order_priority_meta() {
 # print_unavailable_reason <TIP> <ROLE> <TARGET_ID>
 print_unavailable_reason() {
   _ur_tip="$1"; _ur_role="$2"; _ur_id="$3"
-  queue_snapshot_rows "$_ur_tip" "$HS_AGENT" | LC_ALL=C awk -F'\t' -v role="$_ur_role" -v id="$_ur_id" '
+  _ur_rows=$(queue_snapshot_rows "$_ur_tip" "$HS_AGENT") || exit 1
+  emit_snapshot_rows "$_ur_rows" | LC_ALL=C awk -F'\t' -v role="$_ur_role" -v id="$_ur_id" '
     ("#" $1) == ("#" id) {
       found = 1
       print "DECLARED_PRIORITY: " $13
@@ -4889,7 +4611,9 @@ case "$CMD" in
   order-list)
     TIP=$(ledger_fetch || true)
     [ -n "$TIP" ] || { echo "=== NO_ORDER_LEDGER ==="; exit 0; }
-    queue_snapshot_rows "$TIP" "$HS_AGENT" | LC_ALL=C awk -F'\t' -v agent="$HS_AGENT" '
+    hs_ensure_orders_evaluator || exit 1
+    _ol_rows=$(queue_snapshot_rows "$TIP" "$HS_AGENT") || exit 1
+    emit_snapshot_rows "$_ol_rows" | LC_ALL=C awk -F'\t' -v agent="$HS_AGENT" '
       BEGIN {
         print "=== GLOBAL_ORDER (active sorted by effective priority, then natural ID) ==="
         bg = ""; rg = ""; br = ""; rr = ""
@@ -6181,13 +5905,15 @@ case "$CMD" in
           continue
         fi
       fi
-      ID=$(next_order_id "$TIP" "$ROLE" "$TARGET_ID")
+      hs_ensure_orders_evaluator || exit 1
+      ID=$(next_order_id "$TIP" "$ROLE" "$TARGET_ID") || exit 1
       _stk_on=""; _stk_base=""; _stk_chain=""
       if [ -z "$ID" ] && [ "$ROLE" = builder ]; then
         if [ -n "$TARGET_ID" ]; then
           _stk_cands="$TARGET_ID"
         else
-          _stk_cands=$(queue_snapshot_rows "$TIP" "$HS_AGENT" | LC_ALL=C awk -F'\t' '$2=="NEW" {print $1}')
+          _stk_rows=$(queue_snapshot_rows "$TIP" "$HS_AGENT") || exit 1
+          _stk_cands=$(emit_snapshot_rows "$_stk_rows" | LC_ALL=C awk -F'\t' '$2=="NEW" {print $1}')
         fi
         for _sc in $_stk_cands; do
           git cat-file -e "$TIP:orders/$_sc.md" 2>/dev/null || continue
@@ -6240,7 +5966,8 @@ case "$CMD" in
       fi
       if [ -n "${4:-}" ] && [ "$4" != "$ID" ]; then echo "ORDER_CHANGED"; exit 2; fi
       if [ "$CMD" = order-peek ]; then
-        _qr=$(queue_snapshot_rows "$TIP" "$HS_AGENT" | LC_ALL=C awk -F'\t' -v role="$ROLE" -v id="$ID" '
+        _qr_rows=$(queue_snapshot_rows "$TIP" "$HS_AGENT") || exit 1
+        _qr=$(emit_snapshot_rows "$_qr_rows" | LC_ALL=C awk -F'\t' -v role="$ROLE" -v id="$ID" '
           role == "builder" && $24 == 1 { rk++; if (("#" $1) == ("#" id)) { print rk; exit } }
           role == "reviewer" && $25 == 1 { rk++; if (("#" $1) == ("#" id)) { print rk; exit } }')
         echo "=== ORDER_PEEK: $ID ==="
@@ -6304,10 +6031,11 @@ case "$CMD" in
     done
     printf '%s' "$_only$_list$_busy" | grep -q '[^0-9a-z,]' && order_conflict "IDs must be separated by commas"
     TIP=$(ledger_fetch) && [ -n "$TIP" ] || order_conflict "ledger unavailable"
-    _fn_rows=$(queue_snapshot_rows "$TIP" "$HS_AGENT")
+    hs_ensure_orders_evaluator || exit 1
+    _fn_rows=$(queue_snapshot_rows "$TIP" "$HS_AGENT") || exit 1
     # Orders under way keep their files until they are merged, whoever holds them.
-    _fn_running=$(printf '%s\n' "$_fn_rows" | LC_ALL=C awk -F'\t' -v busy="$_busy" '$2=="CLAIMED" || ($2=="NEW" && index(busy, "," $1 ",")) {print $1}')
-    _fn_eligible=$(printf '%s\n' "$_fn_rows" | LC_ALL=C awk -F'\t' -v list="$_list$_only" '$2=="NEW" && $24==1 { if (index(list, "," $1 ",")) print $1; else rest=rest $1 "\n" } END { printf "%s", rest }')
+    _fn_running=$(emit_snapshot_rows "$_fn_rows" | LC_ALL=C awk -F'\t' -v busy="$_busy" '$2=="CLAIMED" || ($2=="NEW" && index(busy, "," $1 ",")) {print $1}')
+    _fn_eligible=$(emit_snapshot_rows "$_fn_rows" | LC_ALL=C awk -F'\t' -v list="$_list$_only" '$2=="NEW" && $24==1 { if (index(list, "," $1 ",")) print $1; else rest=rest $1 "\n" } END { printf "%s", rest }')
     for ID in $_fn_eligible; do
       case "$_only" in ''|*",$ID,"*) ;; *) continue ;; esac
       case "$_busy" in *",$ID,"*) continue ;; esac
@@ -6336,7 +6064,7 @@ case "$CMD" in
       exit 0
     done
     # extended policy (rule ①): only after no normal order is claimable, consider stackable NEW orders.
-    _fn_stack_cands=$(printf '%s\n' "$_fn_rows" | LC_ALL=C awk -F'\t' -v list="$_list$_only" '$2=="NEW" && $24!=1 { if (index(list, "," $1 ",")) print $1; else rest=rest $1 "\n" } END { printf "%s", rest }')
+    _fn_stack_cands=$(emit_snapshot_rows "$_fn_rows" | LC_ALL=C awk -F'\t' -v list="$_list$_only" '$2=="NEW" && $24!=1 { if (index(list, "," $1 ",")) print $1; else rest=rest $1 "\n" } END { printf "%s", rest }')
     for ID in $_fn_stack_cands; do
       case "$_only" in ''|*",$ID,"*) ;; *) continue ;; esac
       case "$_busy" in *",$ID,"*) continue ;; esac
@@ -6395,7 +6123,9 @@ case "$CMD" in
       if [ -n "$R" ] && [ "$R" != "$SEEN" ]; then
         SEEN="$R"
         git fetch -q origin "+refs/heads/$ORDER_LEDGER:refs/remotes/origin/$ORDER_LEDGER"
-        if [ -n "$(next_order_id "$R" "$ROLE")" ]; then
+        hs_ensure_orders_evaluator || exit 1
+        _ow_next=$(next_order_id "$R" "$ROLE") || exit 1
+        if [ -n "$_ow_next" ]; then
           rm -f "$STATE_FILE"
           echo "=== ORDER_AVAILABLE: run 'order-next $ROLE' ==="
           exit 0
@@ -6537,7 +6267,9 @@ case "$CMD" in
         MISSING) order_conflict "replacement $REPLACED_BY not found" ;;
         CANCELLED) order_conflict "replacement $REPLACED_BY is cancelled" ;;
       esac
-      _dependents=$(queue_snapshot_rows "$TIP" "" | LC_ALL=C awk -F'\t' -v id="$ID" '
+      hs_ensure_orders_evaluator || exit 1
+      _dep_rows=$(queue_snapshot_rows "$TIP" "") || exit 1
+      _dependents=$(emit_snapshot_rows "$_dep_rows" | LC_ALL=C awk -F'\t' -v id="$ID" '
         $2=="DONE" || $2=="CANCELLED" || ("#" $1)==("#" id) { next }
         {
           n=split($4, dep, ",")
@@ -7107,7 +6839,9 @@ case "$CMD" in
                 \[ORDER:AMEND\]state=CLAIMED) ;;
                 \[ORDER:CLAIM\]*|\[ORDER:TAKEOVER\]*|\[ORDER:BLOCKED\]*|\[ORDER:REVIEWER\]*) ;;
                 *)
-                  if [ -n "$(next_order_id "origin/$_br" builder)" ]; then
+                  hs_ensure_orders_evaluator || exit 1
+                  _w_next=$(next_order_id "origin/$_br" builder) || exit 1
+                  if [ -n "$_w_next" ]; then
                     printf 'EVENT %s :: %s\n' "$_br" "$_subj" >> "$EVENTS_FILE"
                   fi
                   ;;
@@ -7116,7 +6850,9 @@ case "$CMD" in
               case "$_subj" in
                 \[ORDER:REVIEWER\]*|\[ORDER:TAKEOVER\]*) ;;
                 *)
-                  if [ -n "$(next_order_id "origin/$_br" reviewer)" ]; then
+                  hs_ensure_orders_evaluator || exit 1
+                  _w_next=$(next_order_id "origin/$_br" reviewer) || exit 1
+                  if [ -n "$_w_next" ]; then
                     printf 'EVENT %s :: %s\n' "$_br" "$_subj" >> "$EVENTS_FILE"
                   fi
                   ;;

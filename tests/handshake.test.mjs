@@ -14,6 +14,7 @@ const CARRYOVER_SRC = path.join(REPO_ROOT, 'core/review-carryover.mjs');
 const CONTRACTS_SRC = path.join(REPO_ROOT, 'packages/contracts/index.mjs');
 const VERIFICATION_SRC = path.join(REPO_ROOT, 'packages/verification/index.mjs');
 const HANDSHAKE_SRC = path.join(REPO_ROOT, 'packages/handshake/index.mjs');
+const ORDERS_SRC = path.join(REPO_ROOT, 'packages/orders/index.mjs');
 
 function makeTempDir(prefix = 'ai-wf-hs-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -80,9 +81,11 @@ function createFixtureRepo(t, { configOverrides = {}, seedPlanIds = true, seedWo
   fs.mkdirSync(path.join(work, 'packages/contracts'), { recursive: true });
   fs.mkdirSync(path.join(work, 'packages/verification'), { recursive: true });
   fs.mkdirSync(path.join(work, 'packages/handshake'), { recursive: true });
+  fs.mkdirSync(path.join(work, 'packages/orders'), { recursive: true });
   fs.copyFileSync(CONTRACTS_SRC, path.join(work, 'packages/contracts/index.mjs'));
   fs.copyFileSync(VERIFICATION_SRC, path.join(work, 'packages/verification/index.mjs'));
   fs.copyFileSync(HANDSHAKE_SRC, path.join(work, 'packages/handshake/index.mjs'));
+  fs.copyFileSync(ORDERS_SRC, path.join(work, 'packages/orders/index.mjs'));
 
   const baseConfig = {
     schemaVersion: 1,

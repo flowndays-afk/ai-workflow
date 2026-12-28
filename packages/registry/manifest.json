@@ -122,6 +122,35 @@
           "executable": false
         }
       ]
+    },
+    {
+      "name": "orders",
+      "version": "1.0.0",
+      "contractVersion": "1.0.0",
+      "description": "Pure order priority, dependency schedule, and queue snapshot evaluator shared across CLI and dashboard.",
+      "entrypoint": "packages/orders/index.mjs",
+      "vendoredEntrypoint": "scripts/collab/orders/index.mjs",
+      "dependencies": [
+        {
+          "name": "contracts",
+          "contractMajor": 1,
+          "minVersion": "1.0.0"
+        }
+      ],
+      "files": [
+        {
+          "path": "packages/orders/README.md",
+          "vendoredPath": "scripts/collab/orders/README.md",
+          "sha256": "b484a0182afdd4f2eb195959e80cf94ba7420531e8b1067374109c7dce91139f",
+          "executable": false
+        },
+        {
+          "path": "packages/orders/index.mjs",
+          "vendoredPath": "scripts/collab/orders/index.mjs",
+          "sha256": "2e07bf23924d7461534cf5a4f39dea55e0d0a6ed420bf4c712b05451df214be6",
+          "executable": false
+        }
+      ]
     }
   ]
 }

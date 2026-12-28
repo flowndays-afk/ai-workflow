@@ -66,6 +66,7 @@ const COMPANION_MJS_SCRIPTS = Object.freeze([
 const CONTRACTS_PACKAGE_FILE = Object.freeze(['packages/contracts/index.mjs', 'contracts/index.mjs']);
 const VERIFICATION_PACKAGE_FILE = Object.freeze(['packages/verification/index.mjs', 'verification/index.mjs']);
 const HANDSHAKE_PACKAGE_FILE = Object.freeze(['packages/handshake/index.mjs', 'handshake/index.mjs']);
+const ORDERS_PACKAGE_FILE = Object.freeze(['packages/orders/index.mjs', 'orders/index.mjs']);
 
 const TEMPLATE_FILES = Object.freeze([
   ['templates/AGENTS.md', 'AGENTS.md'],
@@ -461,6 +462,41 @@ function sourceUsesHandshakeModule(sourceDir) {
   return false;
 }
 
+function sourceUsesOrdersModule(sourceDir) {
+  try {
+    fs.lstatSync(path.join(sourceDir, 'packages/orders/index.mjs'));
+    return true;
+  } catch {
+    // Check manifest and handshake/order-priority markers below.
+  }
+  const manifestPath = path.join(sourceDir, 'packages/registry/manifest.json');
+  try {
+    const lst = fs.lstatSync(manifestPath);
+    if (lst.isFile() && !lst.isSymbolicLink()) {
+      const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      if (Array.isArray(manifest?.modules) && manifest.modules.some((m) => m && m.name === 'orders')) {
+        return true;
+      }
+    }
+  } catch {
+    // Missing or unreadable manifest handled by modules list / doctor.
+  }
+  for (const rel of ['core/handshake.sh', 'core/order-priority.mjs']) {
+    const target = path.join(sourceDir, rel);
+    try {
+      const lst = fs.lstatSync(target);
+      if (lst.isFile() && !lst.isSymbolicLink()) {
+        if (fs.readFileSync(target, 'utf8').includes('orders/index.mjs')) {
+          return true;
+        }
+      }
+    } catch {
+      // Missing core file handled by buildManagedEntries.
+    }
+  }
+  return false;
+}
+
 function hostRequiresVerificationModules(rootDir, lockedFiles) {
   if (isPlainObject(lockedFiles)) {
     if (Object.prototype.hasOwnProperty.call(lockedFiles, `${SCRIPTS_DIR_RELPATH}/${VERIFICATION_PACKAGE_FILE[1]}`)) {
@@ -499,11 +535,33 @@ function hostRequiresHandshakeModule(rootDir, lockedFiles) {
   return false;
 }
 
+function hostRequiresOrdersModule(rootDir, lockedFiles) {
+  if (isPlainObject(lockedFiles)) {
+    if (Object.prototype.hasOwnProperty.call(lockedFiles, `${SCRIPTS_DIR_RELPATH}/${ORDERS_PACKAGE_FILE[1]}`)) {
+      return true;
+    }
+  }
+  for (const rel of ['handshake.sh', 'order-priority.mjs']) {
+    const stat = lstatNoSymlinkAncestors(rootDir, `${SCRIPTS_DIR_RELPATH}/${rel}`);
+    if (stat.state === 'exists' && stat.lst.isFile()) {
+      try {
+        if (fs.readFileSync(stat.abs, 'utf8').includes('orders/index.mjs')) {
+          return true;
+        }
+      } catch {
+        // Unreadable script reported by integrity check.
+      }
+    }
+  }
+  return false;
+}
+
 function getMandatoryManagedPaths({
   sourceRoot,
   includeFactories,
   includeVerificationModules = false,
   includeHandshakeModule = false,
+  includeOrdersModule = false,
 }) {
   const paths = [
     SCHEMA_RELPATH,
@@ -512,7 +570,7 @@ function getMandatoryManagedPaths({
     `${sourceRoot}/core/git-handshake/scripts/handshake.sh`,
     `${sourceRoot}/core/git-handshake/scripts/config-loader.mjs`,
   ];
-  if (includeVerificationModules || includeHandshakeModule) {
+  if (includeVerificationModules || includeHandshakeModule || includeOrdersModule) {
     paths.push(`${SCRIPTS_DIR_RELPATH}/${CONTRACTS_PACKAGE_FILE[1]}`);
   }
   if (includeVerificationModules) {
@@ -520,6 +578,9 @@ function getMandatoryManagedPaths({
   }
   if (includeHandshakeModule) {
     paths.push(`${SCRIPTS_DIR_RELPATH}/${HANDSHAKE_PACKAGE_FILE[1]}`);
+  }
+  if (includeOrdersModule) {
+    paths.push(`${SCRIPTS_DIR_RELPATH}/${ORDERS_PACKAGE_FILE[1]}`);
   }
   if (includeFactories) {
     paths.push(
@@ -842,17 +903,24 @@ function validateLockfileIntegrity({
       const expectedRequireHs = Array.isArray(expectedEntries) && expectedEntries.some(
         (e) => e.destRel === `${SCRIPTS_DIR_RELPATH}/${HANDSHAKE_PACKAGE_FILE[1]}`,
       );
+      const expectedRequireOrders = Array.isArray(expectedEntries) && expectedEntries.some(
+        (e) => e.destRel === `${SCRIPTS_DIR_RELPATH}/${ORDERS_PACKAGE_FILE[1]}`,
+      );
       const includeVerificationModules = enforceExpectedSet && !hasContentVersionDiff && Array.isArray(expectedEntries)
         ? expectedRequireVer
         : hostRequiresVerificationModules(rootDir, lockedFiles);
       const includeHandshakeModule = enforceExpectedSet && !hasContentVersionDiff && Array.isArray(expectedEntries)
         ? expectedRequireHs
         : hostRequiresHandshakeModule(rootDir, lockedFiles);
+      const includeOrdersModule = enforceExpectedSet && !hasContentVersionDiff && Array.isArray(expectedEntries)
+        ? expectedRequireOrders
+        : hostRequiresOrdersModule(rootDir, lockedFiles);
       for (const mandPath of getMandatoryManagedPaths({
         sourceRoot: mandatoryRoot,
         includeFactories: mandatoryFactories,
         includeVerificationModules,
         includeHandshakeModule,
+        includeOrdersModule,
       })) {
         if (!lockedMap.has(mandPath)) {
           const mandStat = lstatNoSymlinkAncestors(rootDir, mandPath);
@@ -1072,8 +1140,9 @@ function buildManagedPlan({ sourceDir, sourceRoot, includeFactories }) {
   }
   const needsVerification = sourceUsesVerificationModules(sourceDir);
   const needsHandshake = sourceUsesHandshakeModule(sourceDir);
+  const needsOrders = sourceUsesOrdersModule(sourceDir);
   const packageFilesToVendor = [];
-  if (needsVerification || needsHandshake) {
+  if (needsVerification || needsHandshake || needsOrders) {
     packageFilesToVendor.push(CONTRACTS_PACKAGE_FILE);
   }
   if (needsVerification) {
@@ -1081,6 +1150,9 @@ function buildManagedPlan({ sourceDir, sourceRoot, includeFactories }) {
   }
   if (needsHandshake) {
     packageFilesToVendor.push(HANDSHAKE_PACKAGE_FILE);
+  }
+  if (needsOrders) {
+    packageFilesToVendor.push(ORDERS_PACKAGE_FILE);
   }
   for (const [srcRel, destRel] of packageFilesToVendor) {
     const src = path.join(sourceDir, srcRel);
