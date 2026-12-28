@@ -105,6 +105,7 @@ for (const objectFormat of ['sha1', 'sha256']) {
       'scripts/collab/config-loader.mjs',
       'scripts/collab/contracts/index.mjs',
       'scripts/collab/verification/index.mjs',
+      'scripts/collab/handshake/index.mjs',
       'scripts/collab/sync-agent-skills.mjs',
       'ops/agent-skills/registry.json',
       'ops/agent-skills/core/git-handshake/scripts/handshake.sh',
@@ -741,7 +742,7 @@ for (const objectFormat of ['sha1', 'sha256']) {
     fs.chmodSync(verifyScriptPath, 0o755);
     restoreLock();
 
-    for (const relMod of ['scripts/collab/verification/index.mjs', 'scripts/collab/contracts/index.mjs']) {
+    for (const relMod of ['scripts/collab/verification/index.mjs', 'scripts/collab/handshake/index.mjs', 'scripts/collab/contracts/index.mjs']) {
       const modPath = path.join(repoDir, relMod);
       const modBuf = fs.readFileSync(modPath);
       fs.unlinkSync(modPath);
@@ -1572,15 +1573,15 @@ test('cli modules list and doctor verify local layout, legacy v0.1 host compatib
   const localText = runCli(['modules', 'list', '--cwd', REPO_ROOT]);
   assert.equal(localText.status, 0, localText.stderr || localText.stdout);
   assert.match(localText.stdout, /Layout: local \(packages\/registry\/manifest\.json\)/);
-  assert.match(localText.stdout, /Load order: contracts -> registry -> verification/);
-  assert.match(localText.stdout, /MODULES_OK \(3 module\(s\), local layout\)/);
+  assert.match(localText.stdout, /Load order: contracts -> handshake -> registry -> verification/);
+  assert.match(localText.stdout, /MODULES_OK \(4 module\(s\), local layout\)/);
 
   const localJson = runCli(['modules', 'list', '--cwd', REPO_ROOT, '--layout', 'local', '--json']);
   assert.equal(localJson.status, 0, localJson.stderr || localJson.stdout);
   const parsedLocal = JSON.parse(localJson.stdout);
   assert.equal(parsedLocal.ok, true);
   assert.equal(parsedLocal.layout, 'local');
-  assert.deepEqual(parsedLocal.loadOrder, ['contracts', 'registry', 'verification']);
+  assert.deepEqual(parsedLocal.loadOrder, ['contracts', 'handshake', 'registry', 'verification']);
 
   // 2. Help output documents modules list; unknown subcommands and unsafe --manifest fail closed.
   const helpRes = runCli(['--help']);
@@ -1717,20 +1718,23 @@ for (const objectFormat of ['sha1', 'sha256']) {
     const tmpBase = makeTempDir(`aiwf-premod-${objectFormat}-`);
     t.after(() => fs.rmSync(tmpBase, { recursive: true, force: true }));
 
-    // Build a synthetic source repo with commit 1 = pre-module (no verification/contracts) and commit 2 = current.
+    // Build a synthetic source repo with commit 1 = pre-module (no verification/handshake/contracts) and commit 2 = current.
     const srcDir = path.join(tmpBase, 'src');
     fs.cpSync(REPO_ROOT, srcDir, {
       recursive: true,
       filter: (p) => path.basename(p) !== '.git',
     });
     fs.rmSync(path.join(srcDir, 'packages/verification'), { recursive: true, force: true });
+    fs.rmSync(path.join(srcDir, 'packages/handshake'), { recursive: true, force: true });
     fs.rmSync(path.join(srcDir, 'packages/contracts'), { recursive: true, force: true });
     const preManifestPath = path.join(srcDir, 'packages/registry/manifest.json');
     const preManifest = JSON.parse(fs.readFileSync(preManifestPath, 'utf8'));
-    preManifest.modules = preManifest.modules.filter((m) => m.name !== 'verification');
+    preManifest.modules = preManifest.modules.filter((m) => m.name !== 'verification' && m.name !== 'handshake');
     fs.writeFileSync(preManifestPath, `${JSON.stringify(preManifest, null, 2)}\n`);
     fs.writeFileSync(path.join(srcDir, 'core/verify-local-ci.sh'), '#!/bin/sh\nset -eu\necho "legacy verifier"\n');
     fs.chmodSync(path.join(srcDir, 'core/verify-local-ci.sh'), 0o755);
+    fs.writeFileSync(path.join(srcDir, 'core/handshake.sh'), '#!/bin/sh\nset -eu\necho "legacy handshake"\n');
+    fs.chmodSync(path.join(srcDir, 'core/handshake.sh'), 0o755);
 
     execFileSync('git', ['init', '-b', 'main', `--object-format=${objectFormat}`, srcDir], { stdio: 'ignore' });
     execFileSync('git', ['-C', srcDir, 'config', 'user.name', 'Source Fixture']);
@@ -1740,24 +1744,28 @@ for (const objectFormat of ['sha1', 'sha256']) {
     execFileSync('git', ['-C', srcDir, 'tag', 'v0.1-premod']);
     const preCommit = execFileSync('git', ['-C', srcDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
 
-    // Commit 2: add verification & contracts modules and new verify-local-ci.sh.
+    // Commit 2: add verification, handshake & contracts modules and current shell scripts.
     fs.cpSync(path.join(REPO_ROOT, 'packages/contracts'), path.join(srcDir, 'packages/contracts'), { recursive: true });
     fs.cpSync(path.join(REPO_ROOT, 'packages/verification'), path.join(srcDir, 'packages/verification'), { recursive: true });
+    fs.cpSync(path.join(REPO_ROOT, 'packages/handshake'), path.join(srcDir, 'packages/handshake'), { recursive: true });
     fs.copyFileSync(path.join(REPO_ROOT, 'packages/registry/manifest.json'), preManifestPath);
     fs.copyFileSync(path.join(REPO_ROOT, 'core/verify-local-ci.sh'), path.join(srcDir, 'core/verify-local-ci.sh'));
     fs.chmodSync(path.join(srcDir, 'core/verify-local-ci.sh'), 0o755);
+    fs.copyFileSync(path.join(REPO_ROOT, 'core/handshake.sh'), path.join(srcDir, 'core/handshake.sh'));
+    fs.chmodSync(path.join(srcDir, 'core/handshake.sh'), 0o755);
     execFileSync('git', ['-C', srcDir, 'add', '.']);
-    execFileSync('git', ['-C', srcDir, 'commit', '-m', 'with verification module'], { stdio: 'ignore' });
+    execFileSync('git', ['-C', srcDir, 'commit', '-m', 'with verification and handshake modules'], { stdio: 'ignore' });
     execFileSync('git', ['-C', srcDir, 'tag', 'v0.2-ver']);
 
     const hostDir = path.join(tmpBase, 'host');
     fs.mkdirSync(hostDir, { recursive: true });
     initGitRepo(hostDir, objectFormat);
 
-    // 1. Install pre-module pin cleanly (no contracts/verification vendored).
+    // 1. Install pre-module pin cleanly (no contracts/verification/handshake vendored).
     const initPre = runCli(['init', '--cwd', hostDir, '--source', srcDir, '--pin', preCommit]);
     assert.equal(initPre.status, 0, initPre.stderr || initPre.stdout);
     assert.equal(fs.existsSync(path.join(hostDir, 'scripts/collab/verification/index.mjs')), false);
+    assert.equal(fs.existsSync(path.join(hostDir, 'scripts/collab/handshake/index.mjs')), false);
     assert.equal(fs.existsSync(path.join(hostDir, 'scripts/collab/contracts/index.mjs')), false);
 
     // 2. doctor and sync --check both pass on the intact pre-module install.
@@ -1774,32 +1782,36 @@ for (const objectFormat of ['sha1', 'sha256']) {
     assert.equal(upgradeJson.integrityProblems.length, 0, upgradeJson.integrityProblems.join('\n'));
     assert.ok(upgradeJson.versionMismatches.length > 0);
 
-    // 4. Upgrade to v0.2-ver installs both verification and contracts modules.
+    // 4. Upgrade to v0.2-ver installs verification, handshake, and contracts modules.
     const upRes = runCli(['sync', '--cwd', hostDir, '--source', srcDir, '--pin', 'v0.2-ver']);
     assert.equal(upRes.status, 0, upRes.stderr || upRes.stdout);
     assert.equal(fs.existsSync(path.join(hostDir, 'scripts/collab/verification/index.mjs')), true);
+    assert.equal(fs.existsSync(path.join(hostDir, 'scripts/collab/handshake/index.mjs')), true);
     assert.equal(fs.existsSync(path.join(hostDir, 'scripts/collab/contracts/index.mjs')), true);
     assert.equal(runCli(['doctor', '--cwd', hostDir]).status, 0);
 
-    // 5. Removing verification module AND its lock entry on the new install still fails doctor (verify-local-ci.sh marker).
+    // 5. Removing verification OR handshake module AND its lock entry on the new install still fails doctor.
     const lockPath = path.join(hostDir, '.collab/ai-workflow.lock.json');
     const savedLock = fs.readFileSync(lockPath, 'utf8');
-    const verPath = path.join(hostDir, 'scripts/collab/verification/index.mjs');
-    const savedVer = fs.readFileSync(verPath);
-    fs.unlinkSync(verPath);
-    const tamperedLock = JSON.parse(savedLock);
-    delete tamperedLock.managedFiles['scripts/collab/verification/index.mjs'];
-    fs.writeFileSync(lockPath, `${JSON.stringify(tamperedLock, null, 2)}\n`);
-    const docTamper = JSON.parse(runCli(['doctor', '--cwd', hostDir, '--json']).stdout);
-    assert.equal(docTamper.checks.find((c) => c.id === 'lockfile.integrity').status, 'fail');
-    fs.writeFileSync(verPath, savedVer);
-    fs.writeFileSync(lockPath, savedLock);
+    for (const relMod of ['scripts/collab/verification/index.mjs', 'scripts/collab/handshake/index.mjs']) {
+      const modPath = path.join(hostDir, relMod);
+      const savedMod = fs.readFileSync(modPath);
+      fs.unlinkSync(modPath);
+      const tamperedLock = JSON.parse(savedLock);
+      delete tamperedLock.managedFiles[relMod];
+      fs.writeFileSync(lockPath, `${JSON.stringify(tamperedLock, null, 2)}\n`);
+      const docTamper = JSON.parse(runCli(['doctor', '--cwd', hostDir, '--json']).stdout);
+      assert.equal(docTamper.checks.find((c) => c.id === 'lockfile.integrity').status, 'fail', relMod);
+      fs.writeFileSync(modPath, savedMod);
+      fs.writeFileSync(lockPath, savedLock);
+    }
 
-    // 6. Rollback to pre-module pin succeeds cleanly, drops verification/contracts from lockfile (leaving unmanaged copies per [4-F1]), and doctor passes.
+    // 6. Rollback to pre-module pin succeeds cleanly, drops verification/handshake/contracts from lockfile (leaving unmanaged copies per [4-F1]), and doctor passes.
     const rbRes = runCli(['sync', '--cwd', hostDir, '--source', srcDir, '--pin', preCommit]);
     assert.equal(rbRes.status, 0, rbRes.stderr || rbRes.stdout);
     const rbLock = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
     assert.equal(Object.prototype.hasOwnProperty.call(rbLock.managedFiles, 'scripts/collab/verification/index.mjs'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(rbLock.managedFiles, 'scripts/collab/handshake/index.mjs'), false);
     assert.equal(Object.prototype.hasOwnProperty.call(rbLock.managedFiles, 'scripts/collab/contracts/index.mjs'), false);
     assert.equal(runCli(['doctor', '--cwd', hostDir]).status, 0);
 

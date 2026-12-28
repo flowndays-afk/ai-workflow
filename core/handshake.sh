@@ -39,6 +39,51 @@ hs_extract_trusted_file() {
   return 1
 }
 
+# Extract trusted handshake/index.mjs and its sibling contracts/index.mjs from the exact
+# same layout on <REF> into <DEST_DIR>. Never trusts caller-supplied overrides or candidate
+# branch code. Returns 0 on success, 2 when absent on a legacy base, 1 on tamper/error.
+hs_extract_trusted_signal_codec() {
+  _htsc_ref="$1"
+  _htsc_dir="$2"
+  for _htsc_pair in \
+    "scripts/collab/handshake/index.mjs:scripts/collab/contracts/index.mjs" \
+    "packages/handshake/index.mjs:packages/contracts/index.mjs"
+  do
+    _htsc_h="${_htsc_pair%%:*}"
+    _htsc_c="${_htsc_pair#*:}"
+    _htsc_h_ls=$(GIT_NO_REPLACE_OBJECTS=1 git ls-tree "$_htsc_ref" -- "$_htsc_h" 2>/dev/null || true)
+    if [ -z "$_htsc_h_ls" ]; then
+      continue
+    fi
+    case "$_htsc_h_ls" in
+      '100644 blob '*|'100755 blob '*) ;;
+      *)
+        echo "=== MERGE_BLOCKED: refusing non-regular handshake codec module on $_htsc_ref ($_htsc_h) ===" >&2
+        return 1 ;;
+    esac
+    _htsc_c_ls=$(GIT_NO_REPLACE_OBJECTS=1 git ls-tree "$_htsc_ref" -- "$_htsc_c" 2>/dev/null || true)
+    case "$_htsc_c_ls" in
+      '100644 blob '*|'100755 blob '*) ;;
+      *)
+        echo "=== MERGE_BLOCKED: trusted contracts module missing or non-regular on $_htsc_ref ($_htsc_c) ===" >&2
+        return 1 ;;
+    esac
+    mkdir -p "$_htsc_dir/handshake" "$_htsc_dir/contracts" || return 1
+    chmod 700 "$_htsc_dir/handshake" "$_htsc_dir/contracts" || return 1
+    if ! hs_extract_trusted_file "$_htsc_ref" "$_htsc_dir/handshake/index.mjs" "$_htsc_h" >/dev/null; then
+      echo "=== MERGE_BLOCKED: unable to extract trusted handshake codec module on $_htsc_ref ($_htsc_h) ===" >&2
+      return 1
+    fi
+    if ! hs_extract_trusted_file "$_htsc_ref" "$_htsc_dir/contracts/index.mjs" "$_htsc_c" >/dev/null; then
+      echo "=== MERGE_BLOCKED: unable to extract trusted contracts module on $_htsc_ref ($_htsc_c) ===" >&2
+      return 1
+    fi
+    chmod 600 "$_htsc_dir/handshake/index.mjs" "$_htsc_dir/contracts/index.mjs" || return 1
+    return 0
+  done
+  return 2
+}
+
 hs_ensure_loader() {
   [ -n "$_HS_LOADER" ] && [ -f "$_HS_LOADER" ] && return 0
   _hs_boot_base="${HS_DEFAULT_BRANCH:-main}"
@@ -3627,34 +3672,27 @@ EOF
       *) echo "=== MERGE_BLOCKED: explicit [REVIEW:PASS] required for order $_matched_id (got '$_gom_tip') ==="; exit 1 ;;
     esac
     _base_sha_now=$(git rev-parse "origin/$_gom_base")
-    _pass_meta=$(git log -1 --format=%B "$_pass_sha" | awk -v agents_re="$HS_ALLOWED_AGENTS_RE" '
-      {
-        line=$0; sub(/\r$/, "", line)
-        if (line ~ /^READY:/) {
-          rc++
-          val=line; sub(/^READY: /, "", val); sub(/[[:space:]]+$/, "", val)
-          if (line !~ /^READY: / || val !~ /^[0-9a-f]+$/ || (length(val)!=40 && length(val)!=64)) bad=1
-          else { ready=val }
-        }
-        if (line ~ /^BASE:/) {
-          bc++
-          val=line; sub(/^BASE: /, "", val); sub(/[[:space:]]+$/, "", val)
-          if (line !~ /^BASE: / || val !~ /^[0-9a-f]+$/ || (length(val)!=40 && length(val)!=64)) bad=1
-          else { base=val }
-        }
-        if (line ~ /^REVIEWER:/) {
-          vc++
-          if (line !~ ("^REVIEWER: (" agents_re ")[[:space:]]*$")) bad=1
-          else { rev=line; sub(/^REVIEWER: /, "", rev); sub(/[[:space:]]+$/, "", rev) }
-        }
-      }
-      END {
-        if (bad || rc!=1 || bc!=1 || vc!=1) exit 1
-        print ready " " base " " rev
-      }') || {
+    _sc_dir=$(mktemp -d "${TMPDIR:-/tmp}/aiwf-signal-codec.XXXXXX") || {
+      echo '=== MERGE_BLOCKED: cannot create temp dir for handshake signal codec ==='
+      exit 1
+    }
+    chmod 700 "$_sc_dir" || { rm -rf "$_sc_dir"; echo '=== MERGE_BLOCKED: cannot secure temp dir for handshake signal codec ==='; exit 1; }
+    _sc_rc=0
+    hs_extract_trusted_signal_codec "$_base_sha_now" "$_sc_dir" || _sc_rc=$?
+    if [ "$_sc_rc" -eq 1 ]; then
+      rm -rf "$_sc_dir"
+      exit 1
+    elif [ "$_sc_rc" -eq 2 ]; then
+      rm -rf "$_sc_dir"
+      echo "=== MERGE_BLOCKED: trusted handshake signal codec unavailable on origin/$_gom_base ==="
+      exit 1
+    fi
+    _pass_meta=$(git log -1 --format=%B "$_pass_sha" | env -u NODE_OPTIONS -u NODE_PATH -u HS_SIGNAL_CODEC node "$_sc_dir/handshake/index.mjs" parse-pass --agents-re "$HS_ALLOWED_AGENTS_RE" --format shell) || {
+      rm -rf "$_sc_dir"
       echo '=== MERGE_BLOCKED: [REVIEW:PASS] missing or invalid READY/BASE/REVIEWER binding ==='
       exit 1
     }
+    rm -rf "$_sc_dir"
     set -- $_pass_meta
     _ready_sha="$1"; _review_base="$2"; _review_agent="$3"
     [ "$_review_agent" = "$_r_agent" ] || {
@@ -7415,11 +7453,28 @@ case "$CMD" in
       echo "MINOR_FIX_ACCEPTED: pass=$MINOR_FIX_PASS_SHA head=$HEAD_SHA"
     fi
     if [ "$BYPASS_VERIFIED" != "1" ]; then
-      git log -1 --format=%B "$REVIEW_VERDICT_SHA" | awk '
-        /^MERGE:/ { m++; if ($0 !~ /^MERGE: squash[[:space:]]*$/) bad=1 }
-        /^DEPLOY:/ { d++; if ($0 !~ /^DEPLOY: NO[[:space:]]*$/) bad=1 }
-        END { exit (bad || m!=1 || d!=1) }
-      ' || { echo '=== MERGE_BLOCKED: require MERGE: squash and DEPLOY: NO ==='; exit 1; }
+      _mp_base_sha=$(git rev-parse "origin/$BASE")
+      _mp_sc_dir=$(mktemp -d "${TMPDIR:-/tmp}/aiwf-signal-codec.XXXXXX") || {
+        echo '=== MERGE_BLOCKED: cannot create temp dir for handshake signal codec ==='
+        exit 1
+      }
+      chmod 700 "$_mp_sc_dir" || { rm -rf "$_mp_sc_dir"; echo '=== MERGE_BLOCKED: cannot secure temp dir for handshake signal codec ==='; exit 1; }
+      _mp_sc_rc=0
+      hs_extract_trusted_signal_codec "$_mp_base_sha" "$_mp_sc_dir" || _mp_sc_rc=$?
+      if [ "$_mp_sc_rc" -eq 1 ]; then
+        rm -rf "$_mp_sc_dir"
+        exit 1
+      elif [ "$_mp_sc_rc" -eq 2 ]; then
+        rm -rf "$_mp_sc_dir"
+        echo "=== MERGE_BLOCKED: trusted handshake signal codec unavailable on origin/$BASE ==="
+        exit 1
+      fi
+      git log -1 --format=%B "$REVIEW_VERDICT_SHA" | env -u NODE_OPTIONS -u NODE_PATH -u HS_SIGNAL_CODEC node "$_mp_sc_dir/handshake/index.mjs" parse-directives --agents-re "$HS_ALLOWED_AGENTS_RE" --require-squash --require-deploy-no --format shell >/dev/null || {
+        rm -rf "$_mp_sc_dir"
+        echo '=== MERGE_BLOCKED: require MERGE: squash and DEPLOY: NO ==='
+        exit 1
+      }
+      rm -rf "$_mp_sc_dir"
     fi
 
     # Pin a single same-repo main PR and check it again after CI.

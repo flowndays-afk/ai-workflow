@@ -9,7 +9,7 @@
   "modules": [
     {
       "name": "contracts",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "contractVersion": "1.0.0",
       "description": "Versioned v1 data contracts, fail-closed validators, merge-authorization guard, and legacy adapters.",
       "entrypoint": "packages/contracts/index.mjs",
@@ -31,7 +31,7 @@
         {
           "path": "packages/contracts/index.mjs",
           "vendoredPath": "scripts/collab/contracts/index.mjs",
-          "sha256": "7bed1e722ec7ac68c0a1076608e8e0735c07f891fcf9a2fd886aa75c5df09a74",
+          "sha256": "0c5cf3560e5b71e2a1f43e1ea073fed1bef9ae30c08869d2ac7e0853f6595ecb",
           "executable": false
         }
       ]
@@ -90,6 +90,35 @@
           "path": "packages/verification/index.mjs",
           "vendoredPath": "scripts/collab/verification/index.mjs",
           "sha256": "5a19c26662ad592835c6c5f359e4af9d18e9315afb088d75e3a617c881bca0c3",
+          "executable": false
+        }
+      ]
+    },
+    {
+      "name": "handshake",
+      "version": "1.0.0",
+      "contractVersion": "1.0.0",
+      "description": "Versioned v1 handshake signal codec with strict header validation and legacy interoperability.",
+      "entrypoint": "packages/handshake/index.mjs",
+      "vendoredEntrypoint": "scripts/collab/handshake/index.mjs",
+      "dependencies": [
+        {
+          "name": "contracts",
+          "contractMajor": 1,
+          "minVersion": "1.0.1"
+        }
+      ],
+      "files": [
+        {
+          "path": "packages/handshake/README.md",
+          "vendoredPath": "scripts/collab/handshake/README.md",
+          "sha256": "4975f2cc3c800824b6ab8920c013fd951598e4e9594c0dbdf6cf879865c20eec",
+          "executable": false
+        },
+        {
+          "path": "packages/handshake/index.mjs",
+          "vendoredPath": "scripts/collab/handshake/index.mjs",
+          "sha256": "ba1e950161f133e4dc207098ac81939269a936b1f23fd1e5e04d0a615b61cb59",
           "executable": false
         }
       ]

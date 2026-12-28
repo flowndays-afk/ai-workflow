@@ -63,10 +63,9 @@ const COMPANION_MJS_SCRIPTS = Object.freeze([
   'order-dashboard.mjs',
 ]);
 
-const COMPANION_PACKAGE_FILES = Object.freeze([
-  ['packages/contracts/index.mjs', 'contracts/index.mjs'],
-  ['packages/verification/index.mjs', 'verification/index.mjs'],
-]);
+const CONTRACTS_PACKAGE_FILE = Object.freeze(['packages/contracts/index.mjs', 'contracts/index.mjs']);
+const VERIFICATION_PACKAGE_FILE = Object.freeze(['packages/verification/index.mjs', 'verification/index.mjs']);
+const HANDSHAKE_PACKAGE_FILE = Object.freeze(['packages/handshake/index.mjs', 'handshake/index.mjs']);
 
 const TEMPLATE_FILES = Object.freeze([
   ['templates/AGENTS.md', 'AGENTS.md'],
@@ -429,12 +428,43 @@ function sourceUsesVerificationModules(sourceDir) {
   return false;
 }
 
-function hostRequiresVerificationModules(rootDir, lockedFiles) {
-  if (isPlainObject(lockedFiles)) {
-    for (const [, destRel] of COMPANION_PACKAGE_FILES) {
-      if (Object.prototype.hasOwnProperty.call(lockedFiles, `${SCRIPTS_DIR_RELPATH}/${destRel}`)) {
+function sourceUsesHandshakeModule(sourceDir) {
+  try {
+    fs.lstatSync(path.join(sourceDir, 'packages/handshake/index.mjs'));
+    return true;
+  } catch {
+    // Check manifest and handshake.sh markers below.
+  }
+  const manifestPath = path.join(sourceDir, 'packages/registry/manifest.json');
+  try {
+    const lst = fs.lstatSync(manifestPath);
+    if (lst.isFile() && !lst.isSymbolicLink()) {
+      const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      if (Array.isArray(manifest?.modules) && manifest.modules.some((m) => m && m.name === 'handshake')) {
         return true;
       }
+    }
+  } catch {
+    // Missing or unreadable manifest handled by modules list / doctor.
+  }
+  const hsScript = path.join(sourceDir, 'core/handshake.sh');
+  try {
+    const lst = fs.lstatSync(hsScript);
+    if (lst.isFile() && !lst.isSymbolicLink()) {
+      if (fs.readFileSync(hsScript, 'utf8').includes('handshake/index.mjs')) {
+        return true;
+      }
+    }
+  } catch {
+    // Missing core/handshake.sh handled by buildManagedEntries.
+  }
+  return false;
+}
+
+function hostRequiresVerificationModules(rootDir, lockedFiles) {
+  if (isPlainObject(lockedFiles)) {
+    if (Object.prototype.hasOwnProperty.call(lockedFiles, `${SCRIPTS_DIR_RELPATH}/${VERIFICATION_PACKAGE_FILE[1]}`)) {
+      return true;
     }
   }
   const verifyStat = lstatNoSymlinkAncestors(rootDir, `${SCRIPTS_DIR_RELPATH}/verify-local-ci.sh`);
@@ -450,7 +480,31 @@ function hostRequiresVerificationModules(rootDir, lockedFiles) {
   return false;
 }
 
-function getMandatoryManagedPaths({ sourceRoot, includeFactories, includeVerificationModules = false }) {
+function hostRequiresHandshakeModule(rootDir, lockedFiles) {
+  if (isPlainObject(lockedFiles)) {
+    if (Object.prototype.hasOwnProperty.call(lockedFiles, `${SCRIPTS_DIR_RELPATH}/${HANDSHAKE_PACKAGE_FILE[1]}`)) {
+      return true;
+    }
+  }
+  const hsStat = lstatNoSymlinkAncestors(rootDir, `${SCRIPTS_DIR_RELPATH}/handshake.sh`);
+  if (hsStat.state === 'exists' && hsStat.lst.isFile()) {
+    try {
+      if (fs.readFileSync(hsStat.abs, 'utf8').includes('handshake/index.mjs')) {
+        return true;
+      }
+    } catch {
+      // Unreadable script reported by integrity check.
+    }
+  }
+  return false;
+}
+
+function getMandatoryManagedPaths({
+  sourceRoot,
+  includeFactories,
+  includeVerificationModules = false,
+  includeHandshakeModule = false,
+}) {
   const paths = [
     SCHEMA_RELPATH,
     ...COMPANION_SHELL_SCRIPTS.map((name) => `${SCRIPTS_DIR_RELPATH}/${name}`),
@@ -458,8 +512,14 @@ function getMandatoryManagedPaths({ sourceRoot, includeFactories, includeVerific
     `${sourceRoot}/core/git-handshake/scripts/handshake.sh`,
     `${sourceRoot}/core/git-handshake/scripts/config-loader.mjs`,
   ];
+  if (includeVerificationModules || includeHandshakeModule) {
+    paths.push(`${SCRIPTS_DIR_RELPATH}/${CONTRACTS_PACKAGE_FILE[1]}`);
+  }
   if (includeVerificationModules) {
-    paths.push(...COMPANION_PACKAGE_FILES.map(([, dest]) => `${SCRIPTS_DIR_RELPATH}/${dest}`));
+    paths.push(`${SCRIPTS_DIR_RELPATH}/${VERIFICATION_PACKAGE_FILE[1]}`);
+  }
+  if (includeHandshakeModule) {
+    paths.push(`${SCRIPTS_DIR_RELPATH}/${HANDSHAKE_PACKAGE_FILE[1]}`);
   }
   if (includeFactories) {
     paths.push(
@@ -777,12 +837,23 @@ function validateLockfileIntegrity({
       const mandatoryRoot = validSourceRoot ? lock.sourceRoot : (expectedSourceRoot || 'ops/agent-skills');
       const mandatoryFactories = validIncludeFactories ? lock.includeFactories : false;
       const expectedRequireVer = Array.isArray(expectedEntries) && expectedEntries.some(
-        (e) => e.destRel === `${SCRIPTS_DIR_RELPATH}/verification/index.mjs` || e.destRel === `${SCRIPTS_DIR_RELPATH}/contracts/index.mjs`,
+        (e) => e.destRel === `${SCRIPTS_DIR_RELPATH}/${VERIFICATION_PACKAGE_FILE[1]}`,
+      );
+      const expectedRequireHs = Array.isArray(expectedEntries) && expectedEntries.some(
+        (e) => e.destRel === `${SCRIPTS_DIR_RELPATH}/${HANDSHAKE_PACKAGE_FILE[1]}`,
       );
       const includeVerificationModules = enforceExpectedSet && !hasContentVersionDiff && Array.isArray(expectedEntries)
         ? expectedRequireVer
         : hostRequiresVerificationModules(rootDir, lockedFiles);
-      for (const mandPath of getMandatoryManagedPaths({ sourceRoot: mandatoryRoot, includeFactories: mandatoryFactories, includeVerificationModules })) {
+      const includeHandshakeModule = enforceExpectedSet && !hasContentVersionDiff && Array.isArray(expectedEntries)
+        ? expectedRequireHs
+        : hostRequiresHandshakeModule(rootDir, lockedFiles);
+      for (const mandPath of getMandatoryManagedPaths({
+        sourceRoot: mandatoryRoot,
+        includeFactories: mandatoryFactories,
+        includeVerificationModules,
+        includeHandshakeModule,
+      })) {
         if (!lockedMap.has(mandPath)) {
           const mandStat = lstatNoSymlinkAncestors(rootDir, mandPath);
           const diskNote = mandStat.state === 'missing' ? ' (also missing on disk)' : '';
@@ -999,12 +1070,22 @@ function buildManagedPlan({ sourceDir, sourceRoot, includeFactories }) {
     if (!fs.existsSync(src)) throw new Error(`Missing core module in source: core/${name}`);
     add(`${SCRIPTS_DIR_RELPATH}/${name}`, src, false);
   }
-  if (sourceUsesVerificationModules(sourceDir)) {
-    for (const [srcRel, destRel] of COMPANION_PACKAGE_FILES) {
-      const src = path.join(sourceDir, srcRel);
-      if (!fs.existsSync(src)) throw new Error(`Missing package module in source: ${srcRel}`);
-      add(`${SCRIPTS_DIR_RELPATH}/${destRel}`, src, false);
-    }
+  const needsVerification = sourceUsesVerificationModules(sourceDir);
+  const needsHandshake = sourceUsesHandshakeModule(sourceDir);
+  const packageFilesToVendor = [];
+  if (needsVerification || needsHandshake) {
+    packageFilesToVendor.push(CONTRACTS_PACKAGE_FILE);
+  }
+  if (needsVerification) {
+    packageFilesToVendor.push(VERIFICATION_PACKAGE_FILE);
+  }
+  if (needsHandshake) {
+    packageFilesToVendor.push(HANDSHAKE_PACKAGE_FILE);
+  }
+  for (const [srcRel, destRel] of packageFilesToVendor) {
+    const src = path.join(sourceDir, srcRel);
+    if (!fs.existsSync(src)) throw new Error(`Missing package module in source: ${srcRel}`);
+    add(`${SCRIPTS_DIR_RELPATH}/${destRel}`, src, false);
   }
 
   // Canonical handshake + loader inside git-handshake skill mirror so both
