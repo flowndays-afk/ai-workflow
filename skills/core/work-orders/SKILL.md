@@ -106,7 +106,7 @@ Save the returned `BUILDER_CLAIM` or `REVIEWER_CLAIM` (40-hex SHA-1 or 64-hex SH
 
 ## Workflows, Merge Policy, and Exceptions
 
-- **CROSS (default)**: Independent cross-client Builder and Reviewer, up to `policy.maxRounds` (default 3) review rounds.
+- **CROSS (default)**: Independent cross-client Builder and Reviewer, except for bilateral exchanges, up to `policy.maxRounds` (default 3) review rounds.
 - **CRITICAL**: Mandatory for all `R3` changes, enforced fail-closed on both `order-post` and `guard_order_merge` using `paths.forcedR3` and `paths.failClosedPrefixes` minus `paths.ordinaryAllowlist`. Both sides require `ADVANCED`. Forbids `SWARM`, batch merges, and `MINOR_FIX_ALLOWED`. Red-line `R3` orders attach both dual lenses (`lens-domain-compliance.md` and `lens-contract-regression.md`).
 - **AUTO_AFTER_PASS vs HUMAN_APPROVAL**: Eligible approved implementations (`MERGE_CLASS: APPROVED_IMPL`, concrete `DECISION_BASIS`, `REVERSIBLE: YES`, narrow non-protected `WRITE_SCOPE`, no `DECISION_NEEDED`, clean diff) may use `AUTO_AFTER_PASS`. Changes to protected/trust-root paths, permissions, live money, irreversible migrations, release controls, or pending decisions must stay `HUMAN_APPROVAL` / `MERGE: HOLD`.
 - **SWARM (optional)**: Only low-risk, isolated `R1` `AUTO_AFTER_PASS` tasks using one Builder and one independent read-only Verifier.
@@ -120,3 +120,12 @@ Save the returned `BUILDER_CLAIM` or `REVIEWER_CLAIM` (40-hex SHA-1 or 64-hex SH
 ## Round-End Cross-Module Joint Review
 
 When parallel orders are dispatched in a round, the closer triggers one independent cross-module joint review after the last order merges into the default branch. Deduplicate by `(round, set of merged SHAs)` (default-branch snapshot SHA is for naming/traceability only). Independence is evaluated **per scenario**: no scenario reviewer may have been the Builder for any order in that scenario. Record results, scenario sign-offs, gaps, and follow-up orders in the repository's review log (for example `design/reviews/`). Never infer completion solely from a dashboard disappearing, never introduce scheduled polling, and never mark unresolved high-risk gaps or unsigned scenarios as passed.
+
+## Bilateral role exchange
+
+An open, non-legacy CROSS or CRITICAL order with two distinct STARTED clients can continue without a third client. Only a **paired exchange** permits a historical role reversal. Ordinary takeover, fixed assignments, SWARM and single-client fallback keep their own eligibility rules.
+
+- Finish the review of outstanding code first. Send an actionable FIX on defects. Two consecutive FIX verdicts on distinct READY rounds since the last exchange automatically exchange roles on the second FIX, including a repeated finding. Either participant can request an early exchange with a standalone `SWAP_REQUEST: <reason>` in the READY or FIX body. The exchange runs when the reviewer returns FIX. Do not use a FIX to resolve an owner-only decision.
+- For an owner instruction or a participant request at an existing FIX or PASS, either started participant runs `sh "$HS" order-swap "$ID" "$OBSERVED_TOPIC_SHA" "<reason>"` with their original HS_AGENT, HS_ROLE and HS_CLAIM. Preserve the exact verdict SHA and state the reason. Never abandon unpushed work. With one client offline, use normal takeover or eligible single-client procedures.
+- On ROLE_SWAP, stop both previous sessions. The existing topic and ledger advance atomically. Check `order-status` for the paired claims and CROSS_REVIEW_BOUNDARY. Only the designated new sessions may initialize the new credentials. Sync the topic, retain findings and round numbers, and switch briefs. The new Builder must publish a changed READY. The new Reviewer checks the delta from the boundary, all outstanding findings and full integration against base. Run full verification. Report cross-review, never wholly independent review. No previous PASS, bypass or unreviewed minor fix applies. R3 and HUMAN_APPROVAL require MERGE: HOLD and manual merge.
+- For eligible exchanges this replaces the ordinary repeated-failure and round limits. After two exchanges, another unresolved FIX escalates to the owner. Only the owner may authorize further work after escalation. Existing safety stops and decision blocks still apply.

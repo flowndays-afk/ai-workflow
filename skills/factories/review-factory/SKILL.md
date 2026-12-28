@@ -63,3 +63,5 @@ sh "$WATCH" --known "<ID:ROUND:TIP,...>" --max <seconds>
 
 ### Output & Rollback Contract
 - Outputs independent `[REVIEW:PASS]` (`MERGE: squash` or `MERGE: HOLD`, always `DEPLOY: NO`), `[REVIEW:FIX:N]`, or `[REVIEW:ESCALATE]` signals. Correct mistaken verdicts by pushing a new review signal rather than rewriting history.
+
+Bilateral exchange takes precedence over ordinary round and repeated-failure limits. On sending or receiving FIX, check order-status for paired role changes. Stop stale workers and hand off new sessions per work-orders. Never reuse a pre-exchange PASS.

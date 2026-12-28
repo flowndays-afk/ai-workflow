@@ -23,3 +23,5 @@
    - **Stacked PRs**: Merge strictly bottom-up into the default branch. `merge-pr` blocks downstream orders while any `AFTER` upstream is not `DONE`.
 7. **After confirmed merge**: Record `order-done <ID> "merged <BASE_SHA> deploy=no"` (including any `review-base=... carried-to=...` line if run from another clone). Any `DEPLOY:` value other than `DEPLOY: NO` blocks the handoff.
 8. **Residual trust boundary**: Scripts from `origin/<BASE>` are trusted, while repository test/build commands run from the trial-merged tree as the same OS user (not container-isolated). Independent Reviewer inspection of CI/build/script changes remains essential.
+
+**Bilateral exchange takes precedence over ordinary round limits.** Follow [work-orders](../../work-orders/SKILL.md) on consecutive FIX verdicts or an early swap request. Stop old sessions on ROLE_SWAP. Require fresh claims, a changed READY and full cross-review. For exchanged R3 work always write `MERGE: HOLD` and require manual merge.

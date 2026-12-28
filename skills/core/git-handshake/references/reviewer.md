@@ -17,3 +17,5 @@
    ```
 
 4. **After FIX / SYNC**: By `DAY`, run `sh "$HS" poll reviewer "<BRANCH>"` (or follow scheduled `check reviewer` wakes in [schedule](schedule.md)). On `PEER_STALLED_STOP`, keep the order `CLAIMED`. For red-line `R3` and controlled single-vendor self-reviews, verify both dual lenses (`lens-domain-compliance.md` and `lens-contract-regression.md`) and never emit `MINOR_FIX_ALLOWED`; self-review `R3` `PASS` commits must include `SELF_REVIEW: true` and `LENSES: lens-domain-compliance,lens-contract-regression`. For stacked PRs, `diff-reviewer` diffs from `stack_base..HEAD` and `push-review` appends `STACK_BASE: <sha>`. For `BATCH-WO` S-lane micro-batches, perform one lightweight independent review verifying `<= 150` net diff lines and zero protected/R3 paths.
+
+**Bilateral exchange takes precedence over ordinary round limits.** Follow [work-orders](../../work-orders/SKILL.md) on consecutive FIX verdicts or an early swap request. Stop old sessions on ROLE_SWAP. Require fresh claims, a changed READY and full cross-review. For exchanged R3 work always write `MERGE: HOLD` and require manual merge.

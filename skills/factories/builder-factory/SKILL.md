@@ -41,3 +41,5 @@ disable-model-invocation: true
 
 ### Output & Rollback Contract
 - Outputs feature-branch commits, `[BUILD:READY:N]` manifests, and PRs (`DEPLOY: NO`). Close the PR to abort before merge; revert the single squash merge commit after merge.
+
+Bilateral exchange takes precedence over ordinary round and repeated-failure limits. On sending or receiving FIX, check order-status for paired role changes. Stop stale workers and hand off new sessions per work-orders. Never reuse a pre-exchange PASS.

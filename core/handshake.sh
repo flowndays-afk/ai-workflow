@@ -2979,6 +2979,112 @@ require_started() {
   [ "$record" = "$HS_AGENT STARTED ${HS_CLAIM:-}" ] || order_conflict "start required or stale session"
 }
 
+# Two linked TAKEOVER records preserve existing role readers. Only the second
+# record is a published ref tip. Its boundary identifies the reviewed tree.
+swap_events() {
+  sw_log=$(git log --first-parent --format='%H %s' "$1" --grep="^\\[ORDER:TAKEOVER\\] $2 role=reviewer .* reason=bilateral-swap boundary=") || return 1
+  printf '%s\n' "$sw_log" |
+    awk '$8=="reason=bilateral-swap" {print $1,substr($9,10)}'
+}
+
+swap_context() {
+  sw_events=$(swap_events "$1" "$2") || order_conflict "cannot read exchange history"
+  sw_count=$(printf '%s\n' "$sw_events" | awk 'NF {n++} END {print n+0}')
+  sw_boundary=$(printf '%s\n' "$sw_events" | awk 'NR==1 {print $2}')
+  if [ "$sw_count" -gt 0 ]; then
+    # A free-text takeover reason must never grant a history exception.
+    sw_latest=${sw_events%% *}
+    sw_left=$(git show -s --format=%s "$sw_latest^")
+    sw_right=$(git show -s --format=%s "$sw_latest")
+    sw_from=$(printf '%s\n' "$sw_right" | cut -d' ' -f5 | cut -d= -f2)
+    sw_to=$(printf '%s\n' "$sw_right" | cut -d' ' -f4 | cut -d= -f2)
+    case "$sw_left" in
+      "[ORDER:TAKEOVER] $2 role=builder agent=$sw_from from=$sw_to prev="*" reason=bilateral-swap boundary=$sw_boundary") ;;
+      *) order_conflict "incomplete paired exchange" ;;
+    esac
+    [ "$sw_to" != "$sw_from" ] && [ -n "$sw_boundary" ] ||
+      order_conflict "invalid paired exchange"
+  fi
+}
+
+swap_pair() {
+  sw_b=$(role_record "$1" "$2" builder)
+  sw_r=$(role_record "$1" "$2" reviewer)
+  sw_builder=${sw_b%% *}
+  sw_reviewer=${sw_r%% *}
+  case "$sw_b:$sw_r" in *" STARTED "*:*" STARTED "*) ;; *) return 1 ;; esac
+  case "$sw_builder:$sw_reviewer" in unknown:*|*:unknown) return 1 ;; esac
+  [ "$sw_builder" != "$sw_reviewer" ]
+}
+
+# Both refs advance or neither does. A racing READY or ledger write invalidates
+# this exchange. Never retry with fresh claims on behalf of an old session.
+swap_publish() {
+  sw_old=$1; sw_new=$2; sw_reason=$3
+  swap_pair "$_snapshot" "$_plan" || order_conflict "two distinct started roles required"
+  [ "$(git show -s --format='%P %T' "$sw_new")" = "$sw_old $(git rev-parse "$sw_old^{tree}")" ] ||
+    order_conflict "exchange cannot change code"
+  sw_tree=$(git rev-parse "$_snapshot^{tree}")
+  sw_body=$(printf 'requested_by=%s\nreason=%s\nreview=cross-reviewed\nprevious_head=%s' "$HS_AGENT" "$sw_reason" "$sw_old")
+  sw_bc=$(git commit-tree "$sw_tree" -p "$_snapshot" -m "[ORDER:TAKEOVER] $_plan role=builder agent=$sw_reviewer from=$sw_builder prev=${sw_b##* } reason=bilateral-swap boundary=$sw_new" -m "$sw_body")
+  sw_rc=$(git commit-tree "$sw_tree" -p "$sw_bc" -m "[ORDER:TAKEOVER] $_plan role=reviewer agent=$sw_builder from=$sw_reviewer prev=${sw_r##* } reason=bilateral-swap boundary=$sw_new" -m "$sw_body")
+  git push --atomic --force-with-lease="refs/heads/$BRANCH:$sw_old" --force-with-lease="refs/heads/$ORDER_LEDGER:$_snapshot" origin "$sw_new:refs/heads/$BRANCH" "$sw_rc:refs/heads/$ORDER_LEDGER" ||
+    order_conflict "atomic swap failed; check both remote refs before retry"
+  printf 'ROLE_SWAP: %s\nBOUNDARY: %s\nBUILDER: %s\nBUILDER_CLAIM: %s\nREVIEWER: %s\nREVIEWER_CLAIM: %s\n' "$_plan" "$sw_new" "$sw_reviewer" "$sw_bc" "$sw_builder" "$sw_rc"
+}
+
+# Count separate verdicts, never infer progress from the printed round number.
+swap_review_prepare() {
+  sw_action=normal
+  [ -n "${_plan:-}" ] && [ -n "${_snapshot:-}" ] && open_roles "$_snapshot" "$_plan" || return 0
+  swap_context "$_snapshot" "$_plan"
+  sw_subject=$(head -n 1 "$TMP_REV")
+  case "$sw_subject" in
+    "[REVIEW:PASS]"*)
+      [ "$sw_count" -gt 0 ] || return 0
+      swap_pair "$_snapshot" "$_plan" || order_conflict "cross-review requires two clients"
+      sw_ready=$(git rev-parse HEAD)
+      swap_validate_ready "$sw_ready" "$sw_boundary" "$sw_b"
+      grep -Fxq "READY: $sw_ready" "$TMP_REV" && grep -Fxq "REVIEWER: $sw_reviewer" "$TMP_REV" ||
+        order_conflict "PASS must bind the current READY and reviewer"
+      if grep -q '^MINOR_FIX_ALLOWED:' "$TMP_REV"; then order_conflict "swapped changes require review"; fi
+      if [ "$(order_header_field "$_snapshot" "$_plan" RISK)" = R3 ] ||
+         [ "$(order_header_field "$_snapshot" "$_plan" MERGE_POLICY)" = HUMAN_APPROVAL ]; then
+        [ "$(grep '^MERGE:' "$TMP_REV")" = 'MERGE: HOLD' ] || order_conflict "swapped high-risk work requires MERGE: HOLD"
+      fi
+      printf '\nCROSS_REVIEW: %s %s\n' "$sw_boundary" "${sw_r##* }" >> "$TMP_REV" ;;
+    "[REVIEW:FIX:"*)
+      is_new_merge_policy_id "$_plan" || return 0
+      swap_pair "$_snapshot" "$_plan" || return 0
+      sw_round=$(printf '%s\n' "$sw_subject" | sed -n 's/^\[REVIEW:FIX:\([0-9][0-9]*\)\].*/\1/p')
+      case "$(git log -1 --format=%s)" in "[BUILD:READY:$sw_round]"*) ;; *) return 0 ;; esac
+      if [ "$sw_count" -gt 0 ]; then
+        swap_validate_ready HEAD "$sw_boundary" "$sw_b"
+      fi
+      if [ "$sw_count" -ge 2 ]; then
+        sw_action=escalate
+        printf '[REVIEW:ESCALATE] Two exchanges exhausted; owner decision required\n\n' > "$TMP_REV.cap"
+        cat "$TMP_REV" >> "$TMP_REV.cap"
+        mv "$TMP_REV.cap" "$TMP_REV"
+        return 0
+      fi
+      sw_range=HEAD
+      [ -z "$sw_boundary" ] || sw_range="$sw_boundary..HEAD"
+      sw_prev=$(git log --first-parent --format=%s "$sw_range" | awk '/^\[REVIEW:/ {print; exit}')
+      case "$sw_prev" in "[REVIEW:FIX:"*) sw_action=swap ;; esac
+      if grep -Eq '^SWAP_REQUEST: .+' "$TMP_REV" ||
+         git log -1 --format=%B HEAD | grep -Eq '^SWAP_REQUEST: .+'; then sw_action=swap; fi ;;
+  esac
+}
+
+swap_validate_ready() {
+  case "$(git log -1 --format=%s "$1")" in "[BUILD:READY:"*) ;; *) order_conflict "fresh READY required" ;; esac
+  git merge-base --is-ancestor "$2" "$1" &&
+    [ "$(git rev-parse "$1^{tree}")" != "$(git rev-parse "$2^{tree}")" ] &&
+    [ "$(git log -1 --format=%B "$1" | grep '^SWAP_BUILDER:')" = "SWAP_BUILDER: $2 $3" ] ||
+      order_conflict "new work by the current builder required after exchange"
+}
+
 guard_session() {
   case "$BRANCH" in feat/plan-[0-9]*-*) ;; *) return 0 ;; esac
   _plan=${BRANCH#feat/plan-}
@@ -3312,6 +3418,16 @@ EOF
   _policy=$(order_header_field "$_ledger" "$_matched_id" MERGE_POLICY)
   _workflow=$(order_header_field "$_ledger" "$_matched_id" WORKFLOW)
   _risk=$(order_header_field "$_ledger" "$_matched_id" RISK)
+  swap_context "$_ledger" "$_matched_id"
+  if [ "$sw_count" -gt 0 ]; then
+    [ "$_risk" != R3 ] && [ "$_workflow" = CROSS ] && [ -z "${HS_BYPASS_GRANT:-}" ] ||
+      order_conflict "MERGE_BLOCKED: exchanged critical work requires manual approval; no bypass"
+    swap_pair "$_ledger" "$_matched_id" || order_conflict "MERGE_BLOCKED: distinct clients required"
+    case "$(git log -1 --format=%s "$_gom_head")" in "[REVIEW:PASS]"*) ;; *) order_conflict "fresh PASS required" ;; esac
+    [ "$(git log -1 --format=%B "$_gom_head" | grep '^CROSS_REVIEW:')" = "CROSS_REVIEW: $sw_boundary ${sw_r##* }" ] ||
+      order_conflict "MERGE_BLOCKED: invalid cross-review receipt"
+    swap_validate_ready "$_gom_head^" "$sw_boundary" "$sw_b"
+  fi
 
   # Legacy cutoff: legacy orders (including modern merge policy itself) and non-numeric IDs never auto-convert.
   if ! is_new_merge_policy_id "$_matched_id"; then
@@ -3479,8 +3595,8 @@ EOF
       fi
       _gom_self_review=1
     else
-      if role_ever_engaged "$_ledger" "$_matched_id" reviewer "$_b_agent" ||
-         role_ever_engaged "$_ledger" "$_matched_id" builder "$_r_agent"; then
+      if [ "$sw_count" = 0 ] && { role_ever_engaged "$_ledger" "$_matched_id" reviewer "$_b_agent" ||
+         role_ever_engaged "$_ledger" "$_matched_id" builder "$_r_agent"; }; then
         echo '=== MERGE_BLOCKED: historical cross-role identity conflict ==='
         exit 1
       fi
@@ -4934,6 +5050,11 @@ case "$CMD" in
     if [ "$CMD" = order-status ]; then
       role_summary "$TIP" "$ID" BUILDER builder
       role_summary "$TIP" "$ID" REVIEWER reviewer
+      swap_context "$TIP" "$ID"
+      if [ "$sw_count" -gt 0 ]; then
+        echo "CROSS_REVIEW_BOUNDARY: $sw_boundary"
+        echo "ROLE_EXCHANGES: $sw_count"
+      fi
       echo "OBSERVED_SHA: $(last_order_event "$TIP" "$ID")"
       _amend=$(amend_heads "$TIP" "$ID" | head -n 1)
       [ -z "$_amend" ] || echo "AMEND_HEAD: $_amend"
@@ -4951,6 +5072,39 @@ case "$CMD" in
 
   order-start|order-grab|order-release|order-confirm-unstarted)
     change_role "$@"
+    ;;
+
+  order-swap)
+    ID="${2:?Usage: order-swap ID OBSERVED_HEAD REASON}"
+    sw_head="${3:?observed topic commit required}"
+    sw_reason=$(sanitize_ledger_text "${4:-}" 160)
+    [ -n "$sw_reason" ] || order_conflict "reason required"
+    case "$ID" in ''|*[!0-9]*) order_conflict "invalid order" ;; esac
+    ROLE=${HS_ROLE:-}
+    validate_actor
+    [ -n "$HS_AGENT" ] && [ -n "${HS_CLAIM:-}" ] || order_conflict "started participant required"
+    TIP=$(ledger_fetch)
+    is_new_merge_policy_id "$ID" && open_roles "$TIP" "$ID" || order_conflict "open assignment required"
+    BRANCH=$(order_header_field "$TIP" "$ID" BRANCH)
+    guard_topic "$BRANCH"
+    case "$BRANCH" in feat/plan-"$ID"-*) ;; *) order_conflict "branch mismatch" ;; esac
+    guard_session "$ROLE"
+    [ "$_snapshot" = "$TIP" ] || order_conflict "ledger changed"
+    require_started "$TIP" "$ID" "$ROLE"
+    swap_context "$_snapshot" "$ID"
+    fetch_branch_ref_strict "$BRANCH"
+    [ -n "$FETCHED_BRANCH_REF" ] && [ "$(git rev-parse "$FETCHED_BRANCH_REF")" = "$sw_head" ] ||
+      order_conflict "stale topic"
+    sw_tag=$(git log -1 --format=%s "$sw_head" | cut -d' ' -f1)
+    case "$sw_tag" in
+      "[REVIEW:FIX:"*"]") ;;
+      "[REVIEW:PASS]") sw_tag="[REVIEW:FIX:$(git log -1 --format=%s "$sw_head^" | sed -n 's/^\[BUILD:READY:\([0-9][0-9]*\)\].*/\1/p')]" ;;
+      *) order_conflict "finish the pending review before exchanging roles" ;;
+    esac
+    [ "$sw_tag" != '[REVIEW:FIX:]' ] || order_conflict "missing reviewed round"
+    [ "$sw_boundary" != "$sw_head" ] || order_conflict "already exchanged at this verdict"
+    sw_new=$(git commit-tree "$sw_head^{tree}" -p "$sw_head" -m "$sw_tag Role exchange: $sw_reason" -m "Previous verdict: $sw_head")
+    swap_publish "$sw_head" "$sw_new" "$sw_reason"
     ;;
 
   order-takeover)
@@ -6623,6 +6777,14 @@ case "$CMD" in
     BRANCH="${2:?Usage: handshake.sh push-ready <BRANCH> <ROUND> <SUMMARY> [BODY_FILE] [--mode LIVE|AWAY] [--eta <ISO>] [--next <ISO>]}"
     guard_topic "$BRANCH"
     guard_session builder
+    sw_boundary=
+    if [ -n "${_snapshot:-}" ] && [ -n "${_plan:-}" ]; then
+      swap_context "$_snapshot" "$_plan"
+      if [ -n "$sw_boundary" ]; then
+        swap_pair "$_snapshot" "$_plan" || order_conflict "distinct started roles required"
+        git merge-base --is-ancestor "$sw_boundary" HEAD || order_conflict "sync exchange boundary first"
+      fi
+    fi
     ROUND="${3:?Missing ROUND}"
     SUMMARY="${4:?Missing SUMMARY}"
     shift 4
@@ -6644,13 +6806,16 @@ case "$CMD" in
 
     git add -A
     git status -s
-    if { [ -n "$BODY_FILE" ] && [ -f "$BODY_FILE" ]; } || [ -n "$RV_MODE" ] || [ -n "$RV_ETA" ] || [ -n "$RV_NEXT" ]; then
+    if [ -n "$sw_boundary" ] || { [ -n "$BODY_FILE" ] && [ -f "$BODY_FILE" ]; } || [ -n "$RV_MODE" ] || [ -n "$RV_ETA" ] || [ -n "$RV_NEXT" ]; then
       TMP_COMMIT="/tmp/ready_commit_${SLUG}_$$.txt"
       if [ -n "$BODY_FILE" ] && [ -f "$BODY_FILE" ]; then
         printf '[BUILD:READY:%s] %s\n\n' "$ROUND" "$SUMMARY" > "$TMP_COMMIT"
         cat "$BODY_FILE" >> "$TMP_COMMIT"
       else
         printf '[BUILD:READY:%s] %s\n' "$ROUND" "$SUMMARY" > "$TMP_COMMIT"
+      fi
+      if [ -n "$sw_boundary" ]; then
+        printf '\nSWAP_BUILDER: %s %s\n' "$sw_boundary" "$sw_b" >> "$TMP_COMMIT"
       fi
       append_rendezvous_block "$TMP_COMMIT"
       git commit -F "$TMP_COMMIT"
@@ -6668,6 +6833,11 @@ case "$CMD" in
         echo "=== REBASE_CONFLICT: stop and report to human ==="
         exit 1
       }
+    fi
+    # A concurrent exchange while rebasing must not revive an old session.
+    if [ -n "${_snapshot:-}" ] && [ -n "${HS_CLAIM:-}" ]; then
+      guard_session builder
+      if [ -n "$sw_boundary" ]; then swap_validate_ready HEAD "$sw_boundary" "$sw_b"; fi
     fi
     git push -u origin "HEAD:refs/heads/$BRANCH"
     rm -f "/tmp/poll_idle_builder_$SLUG" "/tmp/poll_pinged_builder_$SLUG"
@@ -6942,11 +7112,17 @@ case "$CMD" in
           esac
         fi ;;
     esac
+    swap_review_prepare
     append_rendezvous_block "$TMP_REV"
     git commit -q --allow-empty -F "$TMP_REV"
     rm -f "$TMP_REV"
     case "$MSG_FILE" in /tmp/*) rm -f "$MSG_FILE" ;; esac
-    git push origin "HEAD:refs/heads/$BRANCH"
+    if [ "$sw_action" = swap ]; then
+      swap_publish "$(git rev-parse HEAD^)" "$(git rev-parse HEAD)" "review request or consecutive fixes"
+    else
+      git push origin "HEAD:refs/heads/$BRANCH"
+      if [ "$sw_action" = escalate ]; then echo 'OWNER_REQUIRED: exchange limit'; fi
+    fi
     rm -f "/tmp/poll_idle_reviewer_$SLUG" "/tmp/poll_pinged_reviewer_$SLUG"
     ;;
 
@@ -7915,7 +8091,7 @@ case "$CMD" in
     ;;
 
   *)
-    echo "Usage: handshake.sh {claim-id|lookup-id|order-hold-new|order-post|order-list|order-show|order-status|order-peek|order-next|order-take|order-start|order-grab|order-release|order-confirm-unstarted|order-takeover|order-amend|order-reconcile-done|factory-reconcile|order-decide|order-delegate-control|batch-wo-check|self-review-status|order-only-client|order-backfill-review|audit-prod-readiness|order-bypass-grant|order-bypass-revoke|order-bypass-list|takeover-deadline|wait-role|signal-base|signal-excludes|check-takeover-eligible|check-ready-delta|order-wait|order-done|order-block|order-cancel|init-builder|push-ready|push-minor-fix|push-builder-signal|init-reviewer|diff-reviewer|push-review|talk|rendezvous|watch|poll|open-pr|merge-pr|verify-local-merge|stack-sync} ..."
+    echo "Usage: handshake.sh {claim-id|lookup-id|order-hold-new|order-post|order-list|order-show|order-status|order-peek|order-next|order-take|order-start|order-grab|order-release|order-confirm-unstarted|order-takeover|order-swap|order-amend|order-reconcile-done|factory-reconcile|order-decide|order-delegate-control|batch-wo-check|self-review-status|order-only-client|order-backfill-review|audit-prod-readiness|order-bypass-grant|order-bypass-revoke|order-bypass-list|takeover-deadline|wait-role|signal-base|signal-excludes|check-takeover-eligible|check-ready-delta|order-wait|order-done|order-block|order-cancel|init-builder|push-ready|push-minor-fix|push-builder-signal|init-reviewer|diff-reviewer|push-review|talk|rendezvous|watch|poll|open-pr|merge-pr|verify-local-merge|stack-sync} ..."
     exit 1
     ;;
 esac

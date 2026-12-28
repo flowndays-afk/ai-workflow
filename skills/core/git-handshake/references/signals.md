@@ -18,3 +18,5 @@
 - `[SYNC:TALK:<ROLE>] <summary>`: Multi-turn technical discussion via `sh "$HS" talk <builder|reviewer> <BRANCH> <MSG_FILE>`, ending with `AGREED: <decision>`.
 - `[SYNC:PING:<ROLE>]` / `[SYNC:HEARTBEAT]`: Liveness and schedule updates. `HEARTBEAT` updates the Rendezvous block without waking the peer; auto `PING` never extends takeover deadlines.
 - **Ledger control tags**: `[ORDER:ONLY_CLIENT]` (explicit owner single-client override), `[ORDER:BACKFILL_REVIEW]` (`pass|blocked|resolved` peer backfill tracking for self-reviews), `[ORDER:BYPASS]` (`grant|revoke|used` owner bypass audit trail), `[ORDER:DELEGATE_CONTROL]` (`disable|enable|overturn|resolve-overturn`; overrides `rules.md` immediately), `[ORDER:STACK_SYNC]` (records 2-parent `stack-sync` commit and carryover result), `[STACK:SYNC]` (branch signal).
+
+**Bilateral exchange takes precedence over ordinary round limits.** Follow [work-orders](../../work-orders/SKILL.md) on consecutive FIX verdicts or an early swap request. Stop old sessions on ROLE_SWAP. Require fresh claims, a changed READY and full cross-review. For exchanged R3 work always write `MERGE: HOLD` and require manual merge.
