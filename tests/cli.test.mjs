@@ -675,13 +675,15 @@ function makePinnedSourceFixture(tmpBase, objectFormat = 'sha1') {
   execFileSync('git', ['init', '-b', 'main', `--object-format=${objectFormat}`, srcDir], { stdio: 'ignore' });
   execFileSync('git', ['-C', srcDir, 'config', 'user.name', 'Source Fixture']);
   execFileSync('git', ['-C', srcDir, 'config', 'user.email', 'source@example.com']);
+  const pkgPath = path.join(srcDir, 'package.json');
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+  pkg.version = '0.1.0';
+  fs.writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`);
   execFileSync('git', ['-C', srcDir, 'add', '.']);
   execFileSync('git', ['-C', srcDir, 'commit', '-m', 'release v0.1.0'], { stdio: 'ignore' });
   execFileSync('git', ['-C', srcDir, 'tag', 'v0.1.0']);
   const commitV1 = execFileSync('git', ['-C', srcDir, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
 
-  const pkgPath = path.join(srcDir, 'package.json');
-  const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
   pkg.version = '0.1.1';
   fs.writeFileSync(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`);
   fs.appendFileSync(path.join(srcDir, 'core', 'order-priority.mjs'), '\n// v0.1.1 release note\n');

@@ -32,6 +32,7 @@
       "config/**",
       "bin/**",
       "core/**",
+      "packages/**",
       "scripts/**",
       ".github/**",
       "skills/**",
@@ -50,6 +51,7 @@
       "core/config-loader.mjs",
       "core/review-route.mjs",
       "core/review-carryover.mjs",
+      "packages/**",
       "scripts/self-host.mjs",
       "scripts/leak-check.mjs",
       "scripts/validate-examples.mjs",
@@ -61,6 +63,7 @@
       "config/**",
       "bin/**",
       "core/**",
+      "packages/**",
       "scripts/**",
       ".github/**",
       "skills/**"
@@ -68,6 +71,7 @@
     "failClosedPrefixes": [
       "bin/",
       "core/",
+      "packages/",
       "scripts/",
       "config/",
       ".github/"

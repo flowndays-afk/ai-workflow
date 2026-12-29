@@ -2,7 +2,7 @@
   "schema": "ai-workflow.module-manifest",
   "version": "1.0.0",
   "distribution": "ai-workflow",
-  "distributionVersion": "0.1.0",
+  "distributionVersion": "0.2.0",
   "contractVersion": "1.0.0",
   "sourceCommit": null,
   "pin": null,

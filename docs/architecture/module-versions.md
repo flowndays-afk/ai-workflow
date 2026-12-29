@@ -120,8 +120,8 @@ All rollback operations stay under human approval and preserve Git ledger histor
 
 - `packages/registry` verifies inventory consistency and file digests against the selected root; it does not yet wire runtime `SELF_HOST_PIN` extraction or signed provenance checks (handled by `scripts/self-host.mjs` and `core/handshake.sh`).
 - Legacy `v0.1` `modules list` inspects lockfile schema and path safety read-only; full per-file content/mode verification for `v0.1` lockfiles remains owned by `doctor`'s `lockfile.integrity` check and `ai-workflow sync --check`.
-- `packages/contracts` note `[7-N12]`–`[7-N16]` remains scheduled for Orders #9–#11; `packages/registry` only consumes `CONTRACT_MAJOR_VERSION`, `assertSupportedMajor`, `isCommitOid`, and `parseSemver`.
-- `ai-workflow init` and `ai-workflow sync` do not yet automatically write `.collab/modules.manifest.json` for `v0.1` host installs; existing `v0.1` installs remain on `legacy-v0.1` compatibility mode until later Milestone B/C orders.
+- `packages/registry` intentionally consumes only `CONTRACT_MAJOR_VERSION`, `assertSupportedMajor`, `isCommitOid`, and `parseSemver` from `packages/contracts` (remaining contract domains are exercised by `packages/verification`, `packages/handshake`, and `packages/orders`).
+- `ai-workflow init` and `ai-workflow sync` do not yet automatically write `.collab/modules.manifest.json` for `v0.1` host installs; existing `v0.1` installs remain on `legacy-v0.1` compatibility mode until selective module upgrade tooling lands in a later release.
 
 ## Verification
 

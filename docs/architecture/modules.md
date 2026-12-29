@@ -114,12 +114,12 @@ npm run test:contracts
 npm run verify
 ```
 
-## Milestone B Migration Order
+## Milestone B Migration Order (Complete)
 
-1. **Order #7 (`packages/contracts`)**: Define v1 contracts, validators, merge guard, synthetic fixtures, and legacy adapters. (Current PR.)
-2. **Order #8 (`packages/registry`)**: Validate module manifests and pinned compatible versions against `packages/contracts`.
-3. **Order #9 (`packages/verification`)**: Extract verification planning and evidence generation behind the existing CLI.
-4. **Order #10 (`packages/handshake`)**: Extract handshake signal codec with full legacy interoperability.
-5. **Order #11 (`packages/orders`)**: Unify live queue and dashboard priority evaluation onto one module.
+1. **Order #7 (`packages/contracts`, PR #7)**: Define v1 contracts, validators, merge guard, synthetic fixtures, and legacy adapters.
+2. **Order #8 (`packages/registry`, PR #9)**: Validate module manifests and pinned compatible versions against `packages/contracts`.
+3. **Order #9 (`packages/verification`, PR #10)**: Extract verification planning and evidence generation behind the existing CLI.
+4. **Order #10 (`packages/handshake`, PR #11)**: Extract handshake signal codec with full legacy interoperability.
+5. **Order #11 (`packages/orders`, PR #13)**: Unify live queue and dashboard priority evaluation onto one module.
 
-> **Rollback**: Revert any individual PR on `main` through independent review while keeping the last owner-approved `SELF_HOST_PIN` (`2ed7e69b604e7064a577e7868e5f28599951b7664552be298ea5973160a7c6ef` or newer) and leaving ledger history untouched.
+> **Rollback**: Revert any individual PR on `main` through independent review in reverse dependency order while keeping the last owner-approved `SELF_HOST_PIN` (`2ed7e69b604e7064a577e7868e5f28599951b7664552be298ea5973160a7c6ef` or newer) and leaving ledger history untouched. See [`docs/v0.2.0-acceptance.md`](../v0.2.0-acceptance.md) for the full Milestone B acceptance record.

@@ -2,7 +2,7 @@
 
 Cross-model AI collaboration workflow with Git-native work orders, independent peer review, and trusted local CI merge gates. Zero external runtime dependencies (Node.js 20+ and POSIX `sh`).
 
-> Status: **`v0.1.0` — Initial public release.** All 8 migration steps are complete and verified on both SHA-1 and SHA-256 Git repositories.
+> Status: **`v0.2.0` candidate — Milestone A (pinned self-hosting, Orders #1-#6) and Milestone B (versioned modular contracts, registry, verification, handshake codec, and unified order priority, Orders #7-#11) complete and verified on both SHA-1 and SHA-256 Git repositories.**
 
 ## Why This Exists
 
@@ -72,9 +72,9 @@ See [`docs/architecture.md`](docs/architecture.md) for the full layout, SHA-1/SH
    sh "$HS" order-peek builder "$HS_AGENT"
    ```
 
-5. **Re-sync or verify drift later**:
+5. **Re-sync or verify drift later** (`--pin` selects the exact version to install, so passing an older commit or tag downgrades the host):
    ```sh
-   node /path/to/ai-workflow/bin/cli.mjs sync --cwd /path/to/host-repo --source /path/to/ai-workflow --pin v0.1.0
+   node /path/to/ai-workflow/bin/cli.mjs sync --cwd /path/to/host-repo --source /path/to/ai-workflow --pin <approved-commit-or-tag>
    node /path/to/ai-workflow/bin/cli.mjs sync --cwd /path/to/host-repo --check
    ```
 
@@ -102,7 +102,8 @@ Never force-push or reset a ledger branch that already contains published IDs or
 | `core/verify-local-ci.sh` | Core | Trusted trial-merge local CI runner executing `ci.localGateCommand` and optional `ci.buildCommand` (skipping build on verified `docsOnly` diffs). |
 | `core/review-route.mjs` & `core/review-carryover.mjs` | Core | Pure review/merge state machine and disjoint-base carryover verification. |
 | `core/order-priority.mjs` & `core/delivery-skills.mjs` | Core | Dependency DAG priority inheritance, cycle detection, and delivery-stage skill routing. |
-| `core/sync-agent-skills.mjs` & `bin/cli.mjs` | Core | Ordinary-file skill synchronizer and vendoring CLI (`init`, `sync`, `doctor`). |
+| `core/sync-agent-skills.mjs` & `bin/cli.mjs` | Core | Ordinary-file skill synchronizer and vendoring CLI (`init`, `sync`, `doctor`, `modules list`). |
+| `packages/` (`contracts`, `registry`, `verification`, `handshake`, `orders`) | Core | Zero-dependency versioned v1 modules for contracts, manifest verification, verification planning, signal codec, and unified queue/dashboard priority evaluation. |
 | `skills/core/` (9 skills) & `skills/lenses/` (2 lenses) | Core | Complete English skill library and mandatory R3/self-review dual lenses. |
 | `skills/factories/` (`builder-factory`, `review-factory`) | Optional | Manual-only polling-mode factory orchestration with decoupled `scan.sh`/`watch.sh` (`--with-factories`). |
 | `core/order-dashboard.mjs` & `core/setup-labels.mjs` | Optional | Read-only pinned GitHub Issue dashboard and label initializer. |
@@ -124,8 +125,12 @@ Never force-push or reset a ledger branch that already contains published IDs or
 ## Documentation
 
 - [`docs/architecture.md`](docs/architecture.md) — 3-branch Git topology, vendored layout, modules, and independence topologies
+- [`docs/architecture/modules.md`](docs/architecture/modules.md) — `v0.2.0` modular architecture, versioned v1 contracts, merge-authorization guard, and legacy adapters
+- [`docs/architecture/module-versions.md`](docs/architecture/module-versions.md) — module manifests, deterministic layout resolution, `legacy-v0.1` compatibility, and rollback procedure
 - [`docs/security-model.md`](docs/security-model.md) — threat model, trusted extraction, protected floor, exception controls, and release isolation
 - [`docs/self-host.md`](docs/self-host.md) — self-hosting `ai-workflow` under a pinned trusted runtime without vendoring into itself
+- [`docs/self-host-acceptance.md`](docs/self-host-acceptance.md) — Milestone A (`v0.1.1`) two-client self-host recovery drill record
+- [`docs/v0.2.0-acceptance.md`](docs/v0.2.0-acceptance.md) — Milestone B (`v0.2.0`) acceptance, compatibility evidence, rollback plan, and owner sign-off record
 - [`docs/roadmap-autonomous.md`](docs/roadmap-autonomous.md) — M0 -> M3 autonomous multi-model architecture blueprint and `design-discuss-v1` protocol
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — development rules, leak guard, SHA-1/SHA-256 requirements, and PR workflow
 - [`SECURITY.md`](SECURITY.md) — supported versions, private disclosure, and known attribution limits
@@ -139,12 +144,14 @@ npm run verify
 ```
 
 This runs:
-1. `npm run syntax-check` — `sh -n` on core and factory shell scripts and `node --check` on all `bin/*.mjs`, `core/*.mjs`, and `scripts/*.mjs`.
+1. `npm run syntax-check` — `sh -n` on core and factory shell scripts and `node --check` on all `bin/*.mjs`, `core/*.mjs`, `scripts/*.mjs`, and `packages/**/*.mjs`.
 2. `npm run leak-check` — blocks symlinks, secret markers, private-project leftovers, and non-English CJK text.
 3. `npm run validate-examples` — validates every starter configuration against [`config/config.schema.json`](config/config.schema.json) and verifies the protected path floor.
-4. `npm test` — parallel `node --test 'tests/**/*.test.mjs'` covering config policy, CLI, end-to-end handshake, companion modules, skills library, and topic-split governance suites (`gov-batch-minorfix`, `gov-stacked-prs`, `gov-bypass-audit-takeover`, `gov-decide-factory`).
+4. `npm test` — parallel `node --test 'tests/**/*.test.mjs'` covering config policy, CLI, end-to-end handshake, self-hosting recovery drills, versioned `packages/*` modules, companion modules, skills library, and topic-split governance suites (`gov-batch-minorfix`, `gov-stacked-prs`, `gov-bypass-audit-takeover`, `gov-decide-factory`).
 
-## v0.1 Migration Roadmap
+## Delivery History
+
+### v0.1 Migration Roadmap
 
 | Step | Scope | Status |
 | :--- | :--- | :--- |
@@ -156,6 +163,13 @@ This runs:
 | 6 | Add parallel topic-split governance integration test suites | Complete |
 | 7 | Expand quickstart guide, architecture & security docs, autonomous roadmap, `CONTRIBUTING.md`, `SECURITY.md` | Complete |
 | 8 | Final audit, compatibility dry-runs, and `v0.1.0` release | Complete |
+
+### Milestone A & B (`v0.1.1` -> `v0.2.0` Candidate)
+
+| Milestone | Orders | Scope | Status |
+| :--- | :--- | :--- | :--- |
+| **Milestone A (`v0.1.1`)** | #1-#6 | Canonical ledger bootstrap, mandatory hotfix builds, strict sync inventory checks, safe factory skill removal, pinned self-host runtime (`scripts/self-host.mjs`), two-client SHA-1/SHA-256 recovery drill | Complete |
+| **Milestone B (`v0.2.0`)** | #7-#11 | Versioned `packages/contracts`, `packages/registry` manifest validator & `modules list`, `packages/verification` planner/evidence, `packages/handshake` v1 signal codec, `packages/orders` unified queue/dashboard evaluator, `packages/**` trust-root protection | Complete (pending owner tag & pin sign-off; see [`docs/v0.2.0-acceptance.md`](docs/v0.2.0-acceptance.md)) |
 
 ## License
 
