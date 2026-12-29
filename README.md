@@ -72,9 +72,9 @@ See [`docs/architecture.md`](docs/architecture.md) for the full layout, SHA-1/SH
    sh "$HS" order-peek builder "$HS_AGENT"
    ```
 
-5. **Re-sync or verify drift later**:
+5. **Re-sync or verify drift later** (`--pin` selects the exact version to install, so passing an older commit or tag downgrades the host):
    ```sh
-   node /path/to/ai-workflow/bin/cli.mjs sync --cwd /path/to/host-repo --source /path/to/ai-workflow --pin v0.1.0
+   node /path/to/ai-workflow/bin/cli.mjs sync --cwd /path/to/host-repo --source /path/to/ai-workflow --pin <approved-commit-or-tag>
    node /path/to/ai-workflow/bin/cli.mjs sync --cwd /path/to/host-repo --check
    ```
 
