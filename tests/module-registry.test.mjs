@@ -137,6 +137,8 @@ test('repository shipped packages/registry/manifest.json validates cleanly and r
   assert.equal(res.legacy, false);
   assert.equal(res.layout, 'local');
   assert.equal(res.manifestPath, LOCAL_MANIFEST_RELPATH);
+  const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
+  assert.equal(res.manifest.distributionVersion, pkg.version);
   assert.deepEqual(res.loadOrder, ['contracts', 'handshake', 'orders', 'registry', 'verification']);
   assert.deepEqual(res.modules.map((m) => m.name), ['contracts', 'handshake', 'orders', 'registry', 'verification']);
   assert.ok(res.modules.every((m) => m.verified));

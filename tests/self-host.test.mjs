@@ -5,7 +5,15 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { BASE_PROTECTED_PATHS, loadConfig, normalizePath } from '../core/config-loader.mjs';
+import {
+  BASE_PROTECTED_PATHS,
+  isForcedR3Path,
+  isProtectedPath,
+  isTrustRootPath,
+  isWriteScopeForbiddenForAuto,
+  loadConfig,
+  normalizePath,
+} from '../core/config-loader.mjs';
 import { buildIsolatedCandidateEnv, validatePinOid } from '../scripts/self-host.mjs';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -110,8 +118,19 @@ test('workflow.config.json self-host profile validates, protects paths, and unse
   for (const basePath of BASE_PROTECTED_PATHS) {
     assert.ok(protectedSet.has(normalizePath(basePath)), `missing BASE_PROTECTED_PATHS entry: ${basePath}`);
   }
-  for (const required of ['workflow.config.json', 'package.json', 'config/**', 'bin/**', 'core/**', 'scripts/**', '.github/**']) {
+  for (const required of ['workflow.config.json', 'package.json', 'config/**', 'bin/**', 'core/**', 'packages/**', 'scripts/**', '.github/**']) {
     assert.ok(protectedSet.has(required), `missing self-host protected path: ${required}`);
+  }
+  const trustRootSet = new Set(cfg.paths.trustRoot.map((s) => normalizePath(typeof s === 'string' ? s : s.pattern)));
+  const forcedR3Set = new Set(cfg.paths.forcedR3.map((s) => normalizePath(typeof s === 'string' ? s : s.pattern)));
+  assert.ok(trustRootSet.has('packages/**'), 'missing packages/** in paths.trustRoot');
+  assert.ok(forcedR3Set.has('packages/**'), 'missing packages/** in paths.forcedR3');
+  assert.ok(cfg.paths.failClosedPrefixes.includes(normalizePath('packages/')), 'missing packages in paths.failClosedPrefixes');
+  for (const pkgSample of ['packages/contracts/index.mjs', 'packages/registry/manifest.json', 'packages/orders/index.mjs']) {
+    assert.equal(isProtectedPath(cfg, pkgSample), true, `${pkgSample} must be protected`);
+    assert.equal(isTrustRootPath(cfg, pkgSample), true, `${pkgSample} must be trustRoot`);
+    assert.equal(isForcedR3Path(cfg, pkgSample), true, `${pkgSample} must be forcedR3`);
+    assert.equal(isWriteScopeForbiddenForAuto(cfg, pkgSample), true, `${pkgSample} must reject AUTO_AFTER_PASS`);
   }
 });
 
